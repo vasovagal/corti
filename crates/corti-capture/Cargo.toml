@@ -12,7 +12,7 @@ corti-core = { workspace = true }
 corti-aec = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
-dirs = "6"
+dirs = "7"
 # Cross-platform: the raw 2-track writer (macOS) and the clean-WAV reader/writer both use hound.
 hound = "3.5"
 # Structured logging for capture milestones (issue #76): clean-WAV write path/size, dropped samples.
