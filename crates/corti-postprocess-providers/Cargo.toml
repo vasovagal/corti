@@ -19,6 +19,6 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-ureq = { version = "2", default-features = true }
+ureq = { version = "3", default-features = true }
 url = "2"
 zeroize = { workspace = true }
