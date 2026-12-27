@@ -71,7 +71,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
 tracing-appender = "0.2"
 # ISO-8601 timestamps for console entries + log file names (UTC, with `Z`).
-jiff = "0.2"
+jiff = "1.1"
 
 # Async edge adapters only (feature-gated): the sync engine stays runtime-free; async lives at the boundary
 # (ADR 0009). `default-features = false` keeps the base pin minimal — crates opt into the features they need.
