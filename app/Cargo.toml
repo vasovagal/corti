@@ -42,7 +42,7 @@ zeroize = { workspace = true }
 ring = "0.17"
 base64 = { workspace = true }
 # Vertex ADC token exchange POSTs to Google's OAuth endpoint over HTTPS on the app's own credential thread.
-ureq = "2"
+ureq = "3"
 # Persisted, hand-editable config file (`~/.local/share/corti/config.toml`). Flat scalar struct only.
 toml = "0.8"
 
