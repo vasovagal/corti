@@ -91,7 +91,7 @@ jobs:
         with:
           cache-key: rel-aarch64-apple-darwin
 
-      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -113,7 +113,7 @@ jobs:
       # No releaseId/tagName: tauri-action builds only and cannot upload its automatic .app.tar.gz.
       # Cargo runs offline and must consume SHERPA_ONNX_LIB_DIR; signing is explicit in config and env.
       - name: Build app and DMG offline (explicit ad-hoc signature)
-        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # action-v0.6.2
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # action-v1.0.1
         env:
           APPLE_SIGNING_IDENTITY: "-"
           CARGO_NET_OFFLINE: "true"
@@ -223,7 +223,7 @@ jobs:
           ssh-key: ${{ secrets.LANDING_PAGE_DEPLOY_KEY }}
 
       - name: Set up Node for landing-page checks
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -270,7 +270,7 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: VERSION="$VERSION" scripts/render-cask.sh > "$RUNNER_TEMP/corti.rb"
       # The credential is minted only after validation and rendering; it can write ONLY homebrew-tap.
-      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         if: steps.gate.outputs.stable == 'true'
         id: app
         with:
