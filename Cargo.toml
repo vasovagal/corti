@@ -63,7 +63,7 @@ unicode-casefold = "0.2"
 unicode-segmentation = "1"
 # Bundled SQLite (vendored, compiled from source) so there's no system-libsqlite dependency. One pin
 # shared by corti-queue and corti-jobs — they borrow the same live Connection, so the types must match.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # Structured logging / diagnostics console (issue #76). Pinned once here so future per-crate
 # instrumentation passes share one tracing version across the workspace.

@@ -1,67 +1,52 @@
 name: rust-setup
 description: >
-  Install the Rust toolchain (aarch64-apple-darwin) and wire the build caches, configured identically
-  across CI and release (LAWS §8). Two complementary layers, no real overlap:
-    - sccache (mozilla-actions/sccache-action, GitHub Actions cache backend) caches rustc invocations.
-      The repo's .cargo/config.toml already sets `rustc-wrapper = "sccache"`; this action installs sccache
-      on the runner and enables the GHA backend so that wrapper works here exactly as it does locally.
-    - Swatinem/rust-cache caches the cargo home (registry index + crate sources) and dependency
-      build-script outputs. Release builds do not trust a restored sherpa native download: release.yml
-      verifies the pinned archive itself and exports SHERPA_ONNX_LIB_DIR before Cargo runs offline.
-  No `ort` cache step (unlike vagus): corti has no `ort`.
+  Install the pinned Rust toolchain and wire the build caches the same way in CI and release (LAWS §8).
+  sccache caches rustc invocations in the GitHub Actions cache; .cargo/config.toml already names it as the
+  wrapper. rust-cache keeps the cargo home and dependency build-script outputs. Runs on main save both
+  caches. Pull requests and tags only read them, because GitHub never restores a cache saved there anywhere else.
 
 inputs:
-  components:
-    description: "Extra rustup components, space-separated (e.g. 'clippy rustfmt')."
-    required: false
-    default: ""
   cache-key:
     description: >
-      Stable cache segment, passed to rust-cache as shared-key (not key). rust-cache's default key embeds
-      github.job; using shared-key drops that segment so any job with the same value restores one
-      shared cache — that's how warm-cache (on main) and the release build job share a single
-      rel-aarch64-apple-darwin cache. Use the same value everywhere they must collide.
-    required: false
-    default: ""
+      Passed to rust-cache as shared-key, so jobs with the same value share one cache. warm-cache and the
+      release build must use the same value.
+    required: true
 
 runs:
   using: composite
   steps:
-    - name: Toolchain (latest stable)
+    - name: Install the toolchain rust-toolchain.toml pins
       shell: bash
       run: |
-        # corti's MSRV (Cargo.toml rust-version) tracks the latest stable, so CI must actually BE on the
-        # latest stable — NOT the runner image's baked-in (often weeks-old) stable. `rustup update stable`
-        # guarantees it; a bare `... || rustup toolchain install stable` would skip the update whenever the
-        # image already had an (older) stable active, which silently fails the MSRV check.
-        rustup update stable --no-self-update
-        rustup default stable
-        rustup target add aarch64-apple-darwin
-        if [ -n "${{ inputs.components }}" ]; then rustup component add ${{ inputs.components }}; fi
+        rustup toolchain install
         rustc -V && cargo -V
 
     - name: Install sccache
-      uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       with:
-        version: "v0.15.0"
+        version: v0.17.0
 
-    - name: Enable sccache (GHA backend) for cargo
+    - name: Configure sccache
       shell: bash
+      env:
+        RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
       run: |
-        # SCCACHE_GHA_ENABLED routes sccache's store to the GitHub Actions cache (not ephemeral local disk).
-        # RUSTC_WRAPPER is redundant with .cargo/config.toml's `rustc-wrapper = "sccache"` but set explicitly
-        # so the wrapper is unambiguous in CI. CARGO_INCREMENTAL=0 because sccache cannot cache incremental
-        # builds and silently bypasses otherwise.
+        # sccache can't cache incremental builds.
         {
           echo "SCCACHE_GHA_ENABLED=true"
+          echo "SCCACHE_GHA_RW_MODE=$RW_MODE"
+          echo "SCCACHE_GHA_VERSION=corti-v1"
+          echo "SCCACHE_BASEDIRS=$GITHUB_WORKSPACE"
           echo "RUSTC_WRAPPER=sccache"
           echo "CARGO_INCREMENTAL=0"
         } >> "$GITHUB_ENV"
 
-    - name: Rust cache (cargo home + dependency build-script outputs)
-      uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+    - name: Restore cargo home and dependency build outputs
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: ${{ inputs.cache-key }}
+        cache-bin: "false"
+        save-if: ${{ github.ref == 'refs/heads/main' }}
 
     - name: Repair incomplete restored sherpa native cache
       shell: bash

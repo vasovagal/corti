@@ -14,15 +14,18 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - id: v
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
@@ -48,6 +51,9 @@ jobs:
   create-release:
     needs: check
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     outputs:
       already_published: ${{ steps.rel.outputs.already_published }}
     steps:
@@ -73,8 +79,13 @@ jobs:
     needs: [check, create-release]
     if: needs.create-release.outputs.already_published != 'true'
     runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/rust-setup
         with:
@@ -145,6 +156,9 @@ jobs:
     needs: [check, create-release, build]
     if: needs.create-release.outputs.already_published != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - name: Verify assets and publish draft
         env:
@@ -174,6 +188,7 @@ jobs:
       needs.create-release.result == 'success' &&
       (needs.publish.result == 'success' || needs.create-release.outputs.already_published == 'true')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Verify public release and read publication time
         id: release
@@ -201,7 +216,7 @@ jobs:
           echo "published_at=$published_at" >> "$GITHUB_OUTPUT"
 
       - name: Check out landing page with Corti-scoped deploy key
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: vasovagal/vasovagal.github.io
           path: landing-page
@@ -226,8 +241,9 @@ jobs:
       always() && needs.check.result == 'success' && needs.create-release.result == 'success' &&
       (needs.publish.result == 'success' || needs.create-release.outputs.already_published == 'true')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Verify stable version and public assets

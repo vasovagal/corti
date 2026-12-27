@@ -8,7 +8,7 @@ before an architectural change; update the matching ADR when a decision changes.
 
 - **Apple Silicon** (`aarch64-apple-darwin`) on **macOS 15+** — no Intel, no universal
   binaries, no older OS (`minimumSystemVersion = 15.0`).
-- **Rust 1.96+** (pinned via `rust-version` in `Cargo.toml`).
+- **Rust**, through rustup: `rust-toolchain.toml` pins the version and components that CI uses.
 - **Node.js 24+** and a current **Xcode / macOS SDK** for the Tauri frontend.
 - **CMake** (`brew install cmake`) — builds the pinned transcribe.cpp C++/Metal backend.
 - **sccache** (`brew install sccache`) — the Rust compiler wrapper selected in `.cargo/config.toml`.
@@ -124,6 +124,9 @@ cargo run -p corti-queue --example inspect                     # inspect the dur
 
 - **CI** ([`ci.yml`](.github/workflows/ci.yml)) builds/tests the frontend, checks formatting, and
   runs strict Clippy and Rust tests on `macos-26`, including AWS-only and local-only app builds.
+  On Linux it checks dependencies against `deny.toml`, lints the shell scripts, and tests the
+  Homebrew publisher. [`security.yml`](.github/workflows/security.yml) repeats the dependency check
+  every Monday.
 - **Native validation** ([`mac-validation.yml`](.github/workflows/mac-validation.yml)) checks each PR
   commit, verifies model downloads, generates synthetic speech, and runs native ASR and boundary
   checks on macOS. This does not establish real microphone, device-change, TCC, or call behavior;
@@ -131,7 +134,7 @@ cargo run -p corti-queue --example inspect                     # inspect the dur
 - **Release** (`release.yml`) is tag-triggered (`v*`): it creates a draft, verifies the pinned native
   input and signed app bundle, uploads only `.dmg` + `.app.zip`, then publishes. The shared Homebrew cask
   is regenerated and pushed manually per `CLAUDE.md`; CI never writes the tap. `warm-cache.yml` pre-seeds
-  the build cache.
+  the build cache. Only `main` writes caches; pull requests read them.
 
 See [`design/adr/`](./design/adr) for the rationale (distribution, signing, backend
 selection, AEC) and [`design/STATUS.md`](./design/STATUS.md) for current state.
