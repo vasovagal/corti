@@ -682,11 +682,13 @@ impl HttpResponseBody for UreqBody {
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
-                    let kind = match error.kind() {
-                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
-                            TransportErrorKind::Timeout
-                        }
-                        _ => TransportErrorKind::Network,
+                    let kind = if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) {
+                        TransportErrorKind::Timeout
+                    } else {
+                        TransportErrorKind::Network
                     };
                     return Err(TransportError::new(kind, RequestDelivery::ResponseStarted));
                 }

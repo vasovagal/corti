@@ -5971,7 +5971,11 @@ impl Service {
                 &context,
                 &targets,
             )
-        };
+        }
+        .map_err(|error| {
+            tracing::error!(target: "corti::hosted", %error, "hosted prompt was not built");
+            ErrorCode::Internal
+        })?;
         let (group_id, target_id) = match identity {
             Some(value) => value,
             None => (self.next_group_id("request")?, None),
@@ -7583,7 +7587,7 @@ fn control_error_code(error: ControlError) -> ErrorCode {
         | ControlError::PartialLaneSelection
         | ControlError::ProviderUnavailable
         | ControlError::ProviderBlocked => ErrorCode::PolicyBlocked,
-        ControlError::Persistence => ErrorCode::Cache,
+        ControlError::Persistence(_) => ErrorCode::Cache,
         ControlError::GenerationOverflow => ErrorCode::Internal,
     }
 }
@@ -7597,7 +7601,9 @@ fn submit_error_code(error: SubmitError) -> ErrorCode {
         | SubmitError::UnknownSubscription => ErrorCode::PolicyBlocked,
         SubmitError::StaleWatermark | SubmitError::DuplicateCall => ErrorCode::Superseded,
         SubmitError::Deadline => ErrorCode::Timeout,
-        SubmitError::AdHocQueueFull | SubmitError::InvalidQuestion => ErrorCode::RateLimited,
+        SubmitError::AdHocQueueFull
+        | SubmitError::InvalidQuestion
+        | SubmitError::InvalidSubscriptions(_) => ErrorCode::RateLimited,
         SubmitError::InvalidRecordingId
         | SubmitError::InvalidOutputLimit
         | SubmitError::GenerationOverflow => ErrorCode::Internal,
@@ -7610,7 +7616,7 @@ fn coordinator_error_code(error: crate::postprocess::CoordinatorError) -> ErrorC
         | crate::postprocess::CoordinatorError::EventFenceMismatch
         | crate::postprocess::CoordinatorError::StaleVertexAttempt
         | crate::postprocess::CoordinatorError::StaleApplication => ErrorCode::Superseded,
-        crate::postprocess::CoordinatorError::Store => ErrorCode::Cache,
+        crate::postprocess::CoordinatorError::Store(_) => ErrorCode::Cache,
     }
 }
 

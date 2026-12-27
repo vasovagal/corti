@@ -12,9 +12,11 @@
 //! a new one. `note_path` is stored so a re-file doesn't duplicate the note. Since schema v3, the row also
 //! carries versioned, content-free capture-processing JSON so retries never confuse raw and cleaned audio.
 
+mod error;
+
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, SecondsFormat, Utc};
 use corti_core::{JobStatus, OwningApp, RecordingMeta};
 use corti_postprocess::{
@@ -24,14 +26,19 @@ use corti_postprocess::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
 
+use error::{During, ReadingField};
+pub use error::{QueueError, Result};
+
 /// Where the queue DB lives. Outside any vault. Override with `$CORTI_DATA_DIR`.
 pub fn data_dir() -> Result<PathBuf> {
-    if let Some(d) = std::env::var_os("CORTI_DATA_DIR") {
-        return Ok(PathBuf::from(d));
+    data_dir_from(std::env::var_os("CORTI_DATA_DIR"), std::env::var_os("HOME"))
+}
+
+fn data_dir_from(configured: Option<OsString>, home: Option<OsString>) -> Result<PathBuf> {
+    if let Some(configured) = configured {
+        return Ok(PathBuf::from(configured));
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .context("cannot resolve $HOME")?;
+    let home = home.map(PathBuf::from).ok_or(QueueError::HomeUnknown)?;
     Ok(home.join(".local/share/corti"))
 }
 
@@ -235,9 +242,9 @@ fn ensure_cost_fields(cost: &PostprocessCost, expected: bool) -> Result<()> {
     if present.into_iter().all(|actual| actual == expected) {
         Ok(())
     } else if expected {
-        bail!("metered postprocess cost is missing tariff provenance")
+        Err(QueueError::MissingTariff)
     } else {
-        bail!("unknown/subscription/local postprocess cost must remain null")
+        Err(QueueError::UnexpectedCost)
     }
 }
 
@@ -284,10 +291,10 @@ impl PostprocessCallRecord {
             || self.recording_id.len() > 512
             || self.recording_id.chars().any(char::is_control)
         {
-            bail!("invalid postprocess recording id");
+            return Err(QueueError::InvalidRecordingId);
         }
         if self.attempt_no == 0 {
-            bail!("postprocess attempt number must be positive");
+            return Err(QueueError::InvalidAttempt);
         }
         self.cost.validate()?;
         Ok(())
@@ -312,25 +319,33 @@ impl Queue {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+            std::fs::create_dir_all(parent).map_err(|source| QueueError::Io {
+                step: "creating",
+                path: parent.to_path_buf(),
+                source,
+            })?;
         }
-        let mut conn =
-            Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut conn = Connection::open(path).map_err(|source| QueueError::Open {
+            path: path.to_path_buf(),
+            source,
+        })?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
-            .context("setting busy_timeout")?;
+            .during("setting busy_timeout")?;
         conn.pragma_update(None, "foreign_keys", true)
-            .context("enabling foreign keys")?;
+            .during("enabling foreign keys")?;
         // WAL keeps readers and the writer from blocking each other and survives crashes cleanly.
         // (journal_mode returns the resulting mode as a row, so read it back rather than execute().)
         let _: String = conn
             .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
-            .context("enabling WAL")?;
-        migrate(&mut conn).context("migrating queue schema")?;
-        conn.execute_batch(SCHEMA).context("creating schema")?;
+            .during("enabling WAL")?;
+        migrate(&mut conn).map_err(|source| QueueError::Migration {
+            step: "migrating queue schema",
+            source: Box::new(source),
+        })?;
+        conn.execute_batch(SCHEMA).during("creating schema")?;
         corti_jobs::Jobs::ensure_schema(&conn)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .context("stamping user_version")?;
+            .during("stamping user_version")?;
         Ok(Self { conn })
     }
 
@@ -347,7 +362,7 @@ impl Queue {
         let transaction = self
             .conn
             .unchecked_transaction()
-            .context("starting failed-job cleanup")?;
+            .during("starting failed-job cleanup")?;
         let candidates = {
             let mut statement = transaction.prepare(
                 "SELECT id,kind,payload FROM jobs WHERE state='failed' AND updated_at < ?1",
@@ -384,7 +399,7 @@ impl Queue {
         }
         transaction
             .commit()
-            .context("persisting failed-job cleanup")?;
+            .during("persisting failed-job cleanup")?;
         Ok(deleted)
     }
 
@@ -394,7 +409,7 @@ impl Queue {
         let transaction = self
             .conn
             .unchecked_transaction()
-            .context("starting recording-job cleanup")?;
+            .during("starting recording-job cleanup")?;
         let candidates = {
             let mut statement = transaction.prepare("SELECT id,payload FROM jobs WHERE kind=?1")?;
             statement
@@ -411,7 +426,7 @@ impl Queue {
         }
         transaction
             .commit()
-            .context("persisting recording-job cleanup")?;
+            .during("persisting recording-job cleanup")?;
         Ok(deleted)
     }
 
@@ -425,11 +440,11 @@ impl Queue {
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .with_context(|| format!("opening {} read-only", path.display()))?;
+        .map_err(|source| QueueError::OpenReadOnly { path, source })?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
-            .context("setting busy_timeout")?;
+            .during("setting busy_timeout")?;
         conn.pragma_update(None, "foreign_keys", true)
-            .context("enabling foreign keys")?;
+            .during("enabling foreign keys")?;
         Ok(Self { conn })
     }
 
@@ -453,7 +468,7 @@ impl Queue {
         let name = meta.owning_app.name.clone();
         let bundle = meta.owning_app.bundle_id.clone();
         let audio = meta.audio_path.to_string_lossy().into_owned();
-        let status = status_to_string(JobStatus::PendingTranscription);
+        let status = enum_token(JobStatus::PendingTranscription)?;
         let now = fmt_dt(Local::now());
         let inserted = self
             .conn
@@ -474,7 +489,7 @@ impl Queue {
                     capture_processing
                 ],
             )
-            .context("inserting recording row")?;
+            .during("inserting recording row")?;
         // `INSERT OR IGNORE` is a no-op when the recording is already tracked; say so rather than implying a
         // fresh enqueue, so the log reads honestly when diagnosing a re-delivery.
         if inserted > 0 {
@@ -488,7 +503,7 @@ impl Queue {
                          WHERE id = ?1",
                         params![id, capture_processing],
                     )
-                    .context("attaching capture processing to existing recording row")?;
+                    .during("attaching capture processing to existing recording row")?;
             }
             tracing::debug!(target: "corti::queue", job_id = %id, "enqueue (already tracked)");
         }
@@ -506,16 +521,16 @@ impl Queue {
 
     /// Set a job's pipeline status.
     pub fn set_status(&self, id: &str, status: JobStatus) -> Result<()> {
-        let status_str = status_to_string(status);
+        let status_str = enum_token(status)?;
         let n = self
             .conn
             .execute(
                 "UPDATE recordings SET status = ?2, updated_at = ?3 WHERE id = ?1",
                 params![id, status_str, fmt_dt(Local::now())],
             )
-            .context("updating status")?;
+            .during("updating status")?;
         if n == 0 {
-            bail!("no recording with id {id}");
+            return Err(QueueError::UnknownRecording(id.to_owned()));
         }
         tracing::debug!(target: "corti::queue", job_id = %id, status = %status_str, "set_status");
         Ok(())
@@ -524,7 +539,7 @@ impl Queue {
     /// Atomically persist the filed note path and transition the recording to `Done` in one SQL update.
     /// A failure leaves both fields unchanged, so callers must not report success or delete recovery inputs.
     pub fn complete_with_note(&self, id: &str, note_path: &Path) -> Result<()> {
-        let done = status_to_string(JobStatus::Done);
+        let done = enum_token(JobStatus::Done)?;
         let note = note_path.to_string_lossy().into_owned();
         let n = self
             .conn
@@ -534,9 +549,9 @@ impl Queue {
                  WHERE id = ?1",
                 params![id, note, done, fmt_dt(Local::now())],
             )
-            .context("completing recording with note")?;
+            .during("completing recording with note")?;
         if n == 0 {
-            bail!("no recording with id {id}");
+            return Err(QueueError::UnknownRecording(id.to_owned()));
         }
         tracing::debug!(
             target: "corti::queue",
@@ -549,7 +564,7 @@ impl Queue {
 
     /// Apply a partial [`JobUpdate`] atomically (only `Some` fields change; `updated_at` always bumps).
     pub fn update(&self, id: &str, fields: JobUpdate) -> Result<()> {
-        let status = fields.status.map(status_to_string);
+        let status = fields.status.map(enum_token).transpose()?;
         let note_path = fields.note_path.map(|p| p.to_string_lossy().into_owned());
         let status_log = status.clone();
         let note_changed = note_path.is_some();
@@ -580,9 +595,9 @@ impl Queue {
                     fmt_dt(Local::now()),
                 ],
             )
-            .context("updating job fields")?;
+            .during("updating job fields")?;
         if n == 0 {
-            bail!("no recording with id {id}");
+            return Err(QueueError::UnknownRecording(id.to_owned()));
         }
         tracing::debug!(
             target: "corti::queue",
@@ -601,7 +616,7 @@ impl Queue {
             status,
             JobStatus::PendingTranscription | JobStatus::PendingNote
         ) {
-            bail!("manual retry cannot reset to {status:?}");
+            return Err(QueueError::InvalidRetryStatus(status));
         }
         let n = self
             .conn
@@ -610,14 +625,14 @@ impl Queue {
                  WHERE id = ?1 AND status = ?4",
                 params![
                     id,
-                    status_to_string(status),
+                    enum_token(status)?,
                     fmt_dt(Local::now()),
-                    status_to_string(JobStatus::Failed),
+                    enum_token(JobStatus::Failed)?,
                 ],
             )
-            .context("resetting failed recording")?;
+            .during("resetting failed recording")?;
         if n == 0 {
-            bail!("no Failed recording with id {id}");
+            return Err(QueueError::NotFailed(id.to_owned()));
         }
         Ok(())
     }
@@ -640,12 +655,12 @@ impl Queue {
         run_at: DateTime<Utc>,
     ) -> Result<()> {
         if payload.get("id").and_then(serde_json::Value::as_str) != Some(id) {
-            bail!("conflicting_recording_job_identity");
+            return Err(QueueError::ConflictingIdentity);
         }
         let transaction = self
             .conn
             .unchecked_transaction()
-            .context("starting manual recording retry")?;
+            .during("starting manual recording retry")?;
         corti_jobs::Jobs::new(&transaction).rearm_recording_in_transaction(
             kind,
             payload,
@@ -655,7 +670,7 @@ impl Queue {
         self.retry_reset_to(id, status)?;
         transaction
             .commit()
-            .context("persisting manual recording retry")
+            .during("persisting manual recording retry")
     }
 
     /// Mark a job `Failed` with an error message (convenience over [`update`](Queue::update)).
@@ -673,8 +688,8 @@ impl Queue {
 
     /// All jobs in a non-terminal state, oldest first — the work to resume on startup.
     pub fn resumable(&self) -> Result<Vec<Job>> {
-        let done = status_to_string(JobStatus::Done);
-        let failed = status_to_string(JobStatus::Failed);
+        let done = enum_token(JobStatus::Done)?;
+        let failed = enum_token(JobStatus::Failed)?;
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {COLS} FROM recordings WHERE status NOT IN (?1, ?2) ORDER BY started_at"
         ))?;
@@ -711,9 +726,9 @@ impl Queue {
                  WHERE id = ?1",
                 params![recording_id, state, updated_at],
             )
-            .context("updating postprocess recording projection")?;
+            .during("updating postprocess recording projection")?;
         if changed == 0 {
-            bail!("no recording with id {recording_id}");
+            return Err(QueueError::UnknownRecording(recording_id.to_owned()));
         }
         Ok(())
     }
@@ -805,7 +820,7 @@ impl Queue {
                     fmt_utc(call.created_at),
                 ],
             )
-            .context("upserting content-free postprocess call")?;
+            .during("upserting content-free postprocess call")?;
         Ok(())
     }
 
@@ -843,8 +858,8 @@ impl Queue {
         let raws = stmt
             .query_map(
                 params![
-                    status_to_string(JobStatus::Done),
-                    status_to_string(JobStatus::Failed),
+                    enum_token(JobStatus::Done)?,
+                    enum_token(JobStatus::Failed)?,
                     fmt_dt(older_than),
                 ],
                 read_row,
@@ -862,11 +877,11 @@ impl Queue {
                 "DELETE FROM recordings WHERE id = ?1 AND status IN (?2, ?3)",
                 params![
                     id,
-                    status_to_string(JobStatus::Done),
-                    status_to_string(JobStatus::Failed),
+                    enum_token(JobStatus::Done)?,
+                    enum_token(JobStatus::Failed)?,
                 ],
             )
-            .context("deleting terminal recording")?;
+            .during("deleting terminal recording")?;
         Ok(deleted > 0)
     }
 
@@ -882,12 +897,12 @@ impl Queue {
             .execute(
                 "DELETE FROM recordings WHERE status IN (?1, ?2) AND updated_at < ?3",
                 params![
-                    status_to_string(JobStatus::Done),
-                    status_to_string(JobStatus::Failed),
+                    enum_token(JobStatus::Done)?,
+                    enum_token(JobStatus::Failed)?,
                     fmt_dt(older_than),
                 ],
             )
-            .context("deleting expired terminal rows")
+            .during("deleting expired terminal rows")
     }
 }
 
@@ -982,9 +997,12 @@ CREATE INDEX IF NOT EXISTS idx_postprocess_time ON postprocess_calls(queued_at);
 fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .context("reading user_version")?;
+        .during("reading user_version")?;
     if version > SCHEMA_VERSION {
-        bail!("queue schema version {version} is newer than supported version {SCHEMA_VERSION}");
+        return Err(QueueError::NewerSchema {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
     }
     if version == SCHEMA_VERSION {
         return Ok(());
@@ -995,15 +1013,24 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             [],
             |r| r.get(0),
         )
-        .context("probing for recordings table")?;
+        .during("probing for recordings table")?;
     if version < 1 && has_table {
-        migrate_v0_to_v1(conn).context("migrating queue schema v0 → v1")?;
+        migrate_v0_to_v1(conn).map_err(|source| QueueError::Migration {
+            step: "migrating queue schema v0 → v1",
+            source: Box::new(source),
+        })?;
     }
     if version < 2 && has_table {
-        migrate_v1_to_v2(conn).context("migrating queue schema v1 → v2")?;
+        migrate_v1_to_v2(conn).map_err(|source| QueueError::Migration {
+            step: "migrating queue schema v1 → v2",
+            source: Box::new(source),
+        })?;
     }
     if version < 3 && has_table {
-        migrate_v2_to_v3(conn).context("migrating queue schema v2 → v3")?;
+        migrate_v2_to_v3(conn).map_err(|source| QueueError::Migration {
+            step: "migrating queue schema v2 → v3",
+            source: Box::new(source),
+        })?;
     }
     Ok(())
 }
@@ -1012,9 +1039,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 /// version in one transaction. The probes make replay safe for a fixture interrupted by an older migration
 /// implementation even though ordinary SQLite transaction rollback is already atomic.
 fn migrate_v1_to_v2(conn: &mut Connection) -> Result<()> {
-    let tx = conn
-        .transaction()
-        .context("starting v1 → v2 migration tx")?;
+    let tx = conn.transaction().during("starting v1 → v2 migration tx")?;
     for (column, declaration) in [
         ("postprocess_state", "TEXT"),
         ("postprocess_updated_at", "TEXT"),
@@ -1027,13 +1052,13 @@ fn migrate_v1_to_v2(conn: &mut Connection) -> Result<()> {
                 params![column],
                 |row| row.get(0),
             )
-            .with_context(|| format!("probing for recordings.{column}"))?;
+            .map_err(|source| QueueError::ProbeColumn { column, source })?;
         if !exists {
             tx.execute(
                 &format!("ALTER TABLE recordings ADD COLUMN {column} {declaration}"),
                 [],
             )
-            .with_context(|| format!("adding recordings.{column}"))?;
+            .map_err(|source| QueueError::AddColumn { column, source })?;
         }
     }
     tx.execute_batch(
@@ -1093,16 +1118,14 @@ fn migrate_v1_to_v2(conn: &mut Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_postprocess_time ON postprocess_calls(queued_at);
          PRAGMA user_version = 2;",
     )
-    .context("creating v2 postprocess call history")?;
-    tx.commit().context("committing v1 → v2 migration")
+    .during("creating v2 postprocess call history")?;
+    tx.commit().during("committing v1 → v2 migration")
 }
 
 /// v2 → v3 adds immutable capture-processing identity. Existing rows intentionally stay NULL: they predate
 /// writer-thread AEC and are therefore handled as raw/unknown by the app's compatibility path.
 fn migrate_v2_to_v3(conn: &mut Connection) -> Result<()> {
-    let tx = conn
-        .transaction()
-        .context("starting v2 → v3 migration tx")?;
+    let tx = conn.transaction().during("starting v2 → v3 migration tx")?;
     let exists: bool = tx
         .query_row(
             "SELECT EXISTS(
@@ -1111,17 +1134,17 @@ fn migrate_v2_to_v3(conn: &mut Connection) -> Result<()> {
             [],
             |row| row.get(0),
         )
-        .context("probing for recordings.capture_processing")?;
+        .during("probing for recordings.capture_processing")?;
     if !exists {
         tx.execute(
             "ALTER TABLE recordings ADD COLUMN capture_processing TEXT",
             [],
         )
-        .context("adding recordings.capture_processing")?;
+        .during("adding recordings.capture_processing")?;
     }
     tx.pragma_update(None, "user_version", 3)
-        .context("stamping queue schema v3")?;
-    tx.commit().context("committing v2 → v3 migration")
+        .during("stamping queue schema v3")?;
+    tx.commit().during("committing v2 → v3 migration")
 }
 
 /// v0 → v1: add `transcribe_secs`, and rewrite every stored timestamp to the fixed-width UTC `…Z` form
@@ -1129,7 +1152,7 @@ fn migrate_v2_to_v3(conn: &mut Connection) -> Result<()> {
 /// order diverges from chronological order the moment two rows carry different offsets (DST transition,
 /// timezone travel), corrupting `ORDER BY started_at` and every `updated_at < cutoff` retention check.
 fn migrate_v0_to_v1(conn: &mut Connection) -> Result<()> {
-    let tx = conn.transaction().context("starting migration tx")?;
+    let tx = conn.transaction().during("starting migration tx")?;
     // Replayed after a crash mid-migration, the column may already be there; the rewrite below is
     // idempotent (re-formatting a `…Z` string is a no-op).
     let has_col: bool = tx
@@ -1138,16 +1161,16 @@ fn migrate_v0_to_v1(conn: &mut Connection) -> Result<()> {
             [],
             |r| r.get(0),
         )
-        .context("probing for transcribe_secs column")?;
+        .during("probing for transcribe_secs column")?;
     if !has_col {
         tx.execute("ALTER TABLE recordings ADD COLUMN transcribe_secs REAL", [])
-            .context("adding transcribe_secs column")?;
+            .during("adding transcribe_secs column")?;
     }
     let rows: Vec<(String, String, Option<String>, String)> = {
         let mut stmt = tx.prepare("SELECT id, started_at, ended_at, updated_at FROM recordings")?;
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()
-            .context("reading rows for timestamp rewrite")?
+            .during("reading rows for timestamp rewrite")?
     };
     {
         let mut write = tx.prepare(
@@ -1161,10 +1184,10 @@ fn migrate_v0_to_v1(conn: &mut Connection) -> Result<()> {
                     ended.as_deref().map(reformat_utc).transpose()?,
                     reformat_utc(&updated)?,
                 ])
-                .with_context(|| format!("rewriting timestamps for {id}"))?;
+                .map_err(|source| QueueError::RewriteTimestamps { id, source })?;
         }
     }
-    tx.commit().context("committing v0 → v1 migration")
+    tx.commit().during("committing v0 → v1 migration")
 }
 
 /// Any-offset RFC3339 → the canonical UTC `…Z` form (what [`fmt_dt`] writes).
@@ -1184,7 +1207,7 @@ pub fn job_id(meta: &RecordingMeta) -> String {
 }
 
 /// Raw column values straight from SQLite, before typed conversion (keeps the rusqlite closure free of
-/// fallible parsing — that happens in [`raw_to_job`] with `anyhow` errors).
+/// fallible parsing — that happens in [`raw_to_job`] with typed errors).
 struct RawRow {
     id: String,
     started_at: String,
@@ -1263,23 +1286,22 @@ fn fmt_dt(dt: DateTime<Local>) -> String {
 }
 
 fn parse_dt(s: &str) -> Result<DateTime<Local>> {
-    Ok(DateTime::parse_from_rfc3339(s)
-        .with_context(|| format!("parsing timestamp {s:?}"))?
-        .with_timezone(&Local))
+    let parsed = DateTime::parse_from_rfc3339(s).map_err(|source| QueueError::Timestamp {
+        text: s.to_owned(),
+        source,
+    })?;
+    Ok(parsed.with_timezone(&Local))
 }
 
 /// `JobStatus` → its snake_case wire form (the canonical encoding the `status` column stores). Using the
 /// `corti-core` serde representation keeps the DB in sync if a variant is ever added.
-fn status_to_string(status: JobStatus) -> String {
-    match serde_json::to_value(status) {
-        Ok(serde_json::Value::String(v)) => v,
-        _ => unreachable!("JobStatus always serializes to a JSON string"),
-    }
-}
-
 fn status_from_str(s: &str) -> Result<JobStatus> {
-    serde_json::from_value(serde_json::Value::String(s.to_string()))
-        .with_context(|| format!("unrecognized JobStatus {s:?}"))
+    serde_json::from_value(serde_json::Value::String(s.to_owned())).map_err(|source| {
+        QueueError::UnknownStatus {
+            text: s.to_owned(),
+            source,
+        }
+    })
 }
 
 const POSTPROCESS_CALL_COLS: &str = "call_id, recording_id, request_group_id, target_id, lane, \
@@ -1472,7 +1494,7 @@ fn raw_to_postprocess_call(raw: RawPostprocessCall) -> Result<PostprocessCallRec
             .currency
             .map(CurrencyCode::new)
             .transpose()
-            .context("reading postprocess currency")?,
+            .map_err(QueueError::Currency)?,
         pricing_catalog_version: raw.pricing_catalog_version,
         tariff_id: raw.tariff_id,
         tariff_effective_at: raw
@@ -1482,22 +1504,20 @@ fn raw_to_postprocess_call(raw: RawPostprocessCall) -> Result<PostprocessCallRec
             .transpose()?,
     };
     let call = PostprocessCallRecord {
-        call_id: CallId::new(raw.call_id).context("reading postprocess call id")?,
+        call_id: CallId::new(raw.call_id).reading("call id")?,
         recording_id: raw.recording_id,
-        request_group_id: RequestGroupId::new(raw.request_group_id)
-            .context("reading postprocess request group id")?,
+        request_group_id: RequestGroupId::new(raw.request_group_id).reading("request group id")?,
         target_id: raw
             .target_id
             .map(TargetId::new)
             .transpose()
-            .context("reading postprocess target id")?,
+            .reading("target id")?,
         lane: enum_from_token(&raw.lane)?,
         attempt_no: raw_u64(raw.attempt_no, "attempt_no")?,
-        provider_id: ProviderId::new(raw.provider_id).context("reading postprocess provider id")?,
-        transport_id: TransportId::new(raw.transport_id)
-            .context("reading postprocess transport id")?,
+        provider_id: ProviderId::new(raw.provider_id).reading("provider id")?,
+        transport_id: TransportId::new(raw.transport_id).reading("transport id")?,
         support_tier: enum_from_token(&raw.support_tier)?,
-        model_id: ModelId::new(raw.model_id).context("reading postprocess model id")?,
+        model_id: ModelId::new(raw.model_id).reading("model id")?,
         adapter_version: raw_u32(raw.adapter_version, "adapter_version")?,
         prompt_version: raw_u32(raw.prompt_version, "prompt_version")?,
         output_schema_version: raw_u32(raw.output_schema_version, "output_schema_version")?,
@@ -1542,42 +1562,56 @@ fn raw_to_postprocess_call(raw: RawPostprocessCall) -> Result<PostprocessCallRec
 }
 
 fn enum_token<T: Serialize>(value: T) -> Result<String> {
-    match serde_json::to_value(value).context("serializing content-free enum token")? {
-        serde_json::Value::String(token) => Ok(token),
-        _ => bail!("content-free enum did not serialize as a string"),
-    }
+    let serde_json::Value::String(token) =
+        serde_json::to_value(value).map_err(QueueError::EncodeToken)?
+    else {
+        return Err(QueueError::TokenNotString);
+    };
+    Ok(token)
 }
 
 fn enum_from_token<T: DeserializeOwned>(token: &str) -> Result<T> {
     serde_json::from_value(serde_json::Value::String(token.to_owned()))
-        .context("unrecognized content-free enum token")
+        .map_err(QueueError::UnknownToken)
 }
 
-fn sqlite_u64(value: u64, label: &str) -> Result<i64> {
-    i64::try_from(value).with_context(|| format!("{label} exceeds SQLite INTEGER range"))
+fn sqlite_u64(value: u64, label: &'static str) -> Result<i64> {
+    i64::try_from(value).map_err(|source| QueueError::IntegerRange {
+        field: label,
+        problem: "exceeds SQLite INTEGER range",
+        source,
+    })
 }
 
-fn sqlite_optional_u64(value: Option<u64>, label: &str) -> Result<Option<i64>> {
+fn sqlite_optional_u64(value: Option<u64>, label: &'static str) -> Result<Option<i64>> {
     value.map(|value| sqlite_u64(value, label)).transpose()
 }
 
-fn raw_u64(value: i64, label: &str) -> Result<u64> {
-    u64::try_from(value).with_context(|| format!("{label} is negative"))
+fn raw_u64(value: i64, label: &'static str) -> Result<u64> {
+    u64::try_from(value).map_err(|source| QueueError::IntegerRange {
+        field: label,
+        problem: "is negative",
+        source,
+    })
 }
 
-fn raw_optional_u64(value: Option<i64>, label: &str) -> Result<Option<u64>> {
+fn raw_optional_u64(value: Option<i64>, label: &'static str) -> Result<Option<u64>> {
     value.map(|value| raw_u64(value, label)).transpose()
 }
 
-fn raw_u32(value: i64, label: &str) -> Result<u32> {
-    u32::try_from(value).with_context(|| format!("{label} is outside the u32 range"))
+fn raw_u32(value: i64, label: &'static str) -> Result<u32> {
+    u32::try_from(value).map_err(|source| QueueError::IntegerRange {
+        field: label,
+        problem: "is outside the u32 range",
+        source,
+    })
 }
 
-fn raw_bool(value: i64, label: &str) -> Result<bool> {
+fn raw_bool(value: i64, label: &'static str) -> Result<bool> {
     match value {
         0 => Ok(false),
         1 => Ok(true),
-        _ => bail!("{label} is not a SQLite boolean"),
+        _ => Err(QueueError::NotBoolean(label)),
     }
 }
 
@@ -1595,9 +1629,8 @@ fn recording_payload_id(raw: &str) -> Option<String> {
 }
 
 fn parse_utc(value: &str) -> Result<DateTime<Utc>> {
-    Ok(DateTime::parse_from_rfc3339(value)
-        .context("parsing postprocess UTC timestamp")?
-        .with_timezone(&Utc))
+    let parsed = DateTime::parse_from_rfc3339(value).map_err(QueueError::PostprocessTimestamp)?;
+    Ok(parsed.with_timezone(&Utc))
 }
 
 #[cfg(test)]
@@ -1957,10 +1990,10 @@ mod tests {
             JobStatus::Done,
             JobStatus::Failed,
         ] {
-            assert_eq!(status_from_str(&status_to_string(s)).unwrap(), s);
+            assert_eq!(status_from_str(&enum_token(s).unwrap()).unwrap(), s);
         }
         assert_eq!(
-            status_to_string(JobStatus::PendingTranscription),
+            enum_token(JobStatus::PendingTranscription).unwrap(),
             "pending_transcription"
         );
         assert!(status_from_str("not_a_status").is_err());
@@ -2359,7 +2392,7 @@ CREATE INDEX IF NOT EXISTS idx_recordings_status ON recordings(status);
     #[test]
     fn manual_recording_rearm_rolls_back_both_authorities_and_reopens_together() {
         let dir = std::env::temp_dir().join(format!("corti-manual-atomic-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         let path = dir.join("queue.db");
         let q = Queue::open_at(&path).unwrap();
         let id = q
@@ -2675,12 +2708,17 @@ CREATE INDEX IF NOT EXISTS idx_recordings_status ON recordings(status);
 
     #[test]
     fn data_dir_respects_override() {
-        // SAFETY: single-threaded test; only this test reads/writes CORTI_DATA_DIR.
-        unsafe { std::env::set_var("CORTI_DATA_DIR", "/tmp/corti-queue-test-data") };
         assert_eq!(
-            data_dir().unwrap(),
+            data_dir_from(Some("/tmp/corti-queue-test-data".into()), None).unwrap(),
             PathBuf::from("/tmp/corti-queue-test-data")
         );
-        unsafe { std::env::remove_var("CORTI_DATA_DIR") };
+        assert_eq!(
+            data_dir_from(None, Some("/home/u".into())).unwrap(),
+            PathBuf::from("/home/u/.local/share/corti")
+        );
+        assert!(matches!(
+            data_dir_from(None, None),
+            Err(QueueError::HomeUnknown)
+        ));
     }
 }

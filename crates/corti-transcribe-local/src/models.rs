@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use crate::error::{LocalError, Result};
 
 /// Stable upstream model identities recorded in transcript provenance.
 pub const PARAKEET_MODEL_ID: &str = "nvidia/parakeet-tdt-0.6b-v3";
@@ -53,15 +53,10 @@ pub fn is_embedding(id: &str) -> bool {
 /// is empty or unknown. This is the single fallback point before an embedding path is built, so a stray value
 /// from env, config, or the webview can never produce a bogus path.
 pub fn embedding_spec(id: &str) -> ModelSpec {
-    let want = if is_embedding(id) {
-        id
-    } else {
-        DEFAULT_EMBEDDING_ID
-    };
     model_catalog()
         .into_iter()
-        .find(|s| s.id == want)
-        .expect("embedding id must exist in the catalog")
+        .find(|spec| is_embedding(id) && spec.id == id)
+        .unwrap_or(TITANET)
 }
 
 /// Resolved paths to sherpa-owned model files. [`discover_for`] validates only the subset the selected
@@ -82,8 +77,7 @@ pub fn resolve_dir(override_dir: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(d) = override_dir {
         return Ok(d);
     }
-    let cache =
-        dirs::cache_dir().ok_or_else(|| anyhow::anyhow!("cannot resolve a cache directory"))?;
+    let cache = dirs::cache_dir().ok_or(LocalError::NoCacheDirectory)?;
     Ok(cache.join("corti").join("models"))
 }
 
@@ -115,24 +109,17 @@ pub fn discover_for(
         vad: dir.join(VAD_FILE),
     };
 
-    let missing: Vec<&Path> = models
+    let missing: Vec<PathBuf> = models
         .required(need_parakeet, need_diarization)
         .into_iter()
-        .filter(|p| !p.exists())
+        .filter(|path| !path.exists())
+        .map(Path::to_path_buf)
         .collect();
     if !missing.is_empty() {
-        let list = missing
-            .iter()
-            .map(|p| format!("  - {}", p.display()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        bail!(
-            "local transcription models are missing under {}:\n{}\n\nFetch them once with:\n  \
-             crates/corti-transcribe-local/fetch-models.sh {}",
-            dir.display(),
-            list,
-            dir.display(),
-        );
+        return Err(LocalError::MissingModels {
+            dir: dir.to_path_buf(),
+            missing,
+        });
     }
     tracing::info!(
         target: "corti::transcribe::local",
@@ -206,6 +193,19 @@ pub struct ModelSpec {
     pub present_rel: &'static str,
 }
 
+const TITANET: ModelSpec = ModelSpec {
+    id: DEFAULT_EMBEDDING_ID,
+    label: "NeMo TitaNet-Large embedding (English)",
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_large.onnx",
+    sha256: "d51abcf31717ef28162f26acb9d44dd4127c3d44c9b8624f699f3425daca8e77",
+    download_bytes: 101405493,
+    kind: ArtifactKind::File,
+    diarize_only: true,
+    asr_engine: None,
+    install_rel: "nemo_en_titanet_large.onnx",
+    present_rel: "nemo_en_titanet_large.onnx",
+};
+
 /// The pinned catalog of model artifacts the local backend can use. Digests and sizes were computed from
 /// pinned sherpa-onnx/Hugging Face artifacts; keep them in lock-step with the URLs.
 pub fn model_catalog() -> Vec<ModelSpec> {
@@ -263,18 +263,7 @@ pub fn model_catalog() -> Vec<ModelSpec> {
         // Speaker-embedding models for far-end diarization — runtime-selectable (see EMBEDDING_IDS); the
         // user downloads + uses one. All English (VoxCeleb-trained); the framework is auto-detected from the
         // .onnx, so they share one diarizer with no per-model wiring.
-        ModelSpec {
-            id: "titanet",
-            label: "NeMo TitaNet-Large embedding (English)",
-            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_large.onnx",
-            sha256: "d51abcf31717ef28162f26acb9d44dd4127c3d44c9b8624f699f3425daca8e77",
-            download_bytes: 101405493,
-            kind: ArtifactKind::File,
-            diarize_only: true,
-            asr_engine: None,
-            install_rel: "nemo_en_titanet_large.onnx",
-            present_rel: "nemo_en_titanet_large.onnx",
-        },
+        TITANET,
         ModelSpec {
             id: "wespeaker-resnet34",
             label: "WeSpeaker ResNet34-LM embedding (English)",

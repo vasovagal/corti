@@ -317,7 +317,13 @@ pub(super) fn validate<'a>(
                     (&before.segment.speaker, &after.segment.speaker),
                     (corti_core::Speaker::Other(_), corti_core::Speaker::Other(_))
                 ),
-                _ => false,
+                StageKind::TrueAsr
+                | StageKind::FallbackAsr
+                | StageKind::ContextSnapshot
+                | StageKind::CleanupAssembly
+                | StageKind::ProviderInput
+                | StageKind::FinalProse
+                | StageKind::Cleanup { .. } => false,
             };
             if !speaker_valid
                 || after.segment.start < last_start

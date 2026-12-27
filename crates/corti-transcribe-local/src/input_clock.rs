@@ -1,6 +1,7 @@
 //! Bounded mapping from native 16 kHz regions back to the channel's original input frames.
 
 use std::collections::VecDeque;
+use std::num::TryFromIntError;
 
 use corti_transcribe::decode::InputSpan;
 
@@ -237,7 +238,8 @@ impl InputClock {
             let first = epoch
                 .input_start
                 .checked_add(
-                    u64::try_from(relative_start / 16_000).map_err(|_| MappingError::Invalid)?,
+                    u64::try_from(relative_start / 16_000)
+                        .map_err(|TryFromIntError { .. }| MappingError::Invalid)?,
                 )
                 .ok_or(MappingError::Invalid)?
                 .min(epoch.input_end);
@@ -245,7 +247,7 @@ impl InputClock {
                 .input_start
                 .checked_add(
                     u64::try_from(relative_end.div_ceil(16_000))
-                        .map_err(|_| MappingError::Invalid)?,
+                        .map_err(|TryFromIntError { .. }| MappingError::Invalid)?,
                 )
                 .ok_or(MappingError::Invalid)?
                 .min(epoch.input_end);

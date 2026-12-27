@@ -23,25 +23,32 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
 use aws_config::BehaviorVersion;
 use corti_core::{OwningApp, RecordingMeta};
 use corti_transcribe::Transcriber;
-use corti_transcribe_aws::{AwsOptions, AwsTranscriber};
+use corti_transcribe_aws::{AwsError, AwsOptions, AwsTranscriber};
 
-fn main() -> Result<()> {
-    let audio = PathBuf::from(
-        std::env::args()
-            .nth(1)
-            .context("usage: transcribe_file <recording.wav>")?,
-    );
-    let bucket = std::env::var("CORTI_AWS_BUCKET")
-        .context("set CORTI_AWS_BUCKET to an S3 bucket to stage audio in")?;
+#[derive(Debug, thiserror::Error)]
+enum ExampleError {
+    #[error("usage: transcribe_file <recording.wav>")]
+    Usage,
+    #[error("set CORTI_AWS_BUCKET to an S3 bucket to stage audio in")]
+    Bucket(#[source] std::env::VarError),
+    #[error("building the tokio runtime")]
+    Runtime(#[source] std::io::Error),
+    #[error(transparent)]
+    Aws(#[from] AwsError),
+}
+
+fn main() -> Result<(), ExampleError> {
+    let audio = PathBuf::from(std::env::args().nth(1).ok_or(ExampleError::Usage)?);
+    let bucket = std::env::var("CORTI_AWS_BUCKET").map_err(ExampleError::Bucket)?;
 
     // The app's job: resolve credentials/region via the standard chain.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
+        .build()
+        .map_err(ExampleError::Runtime)?;
     let sdk_config =
         rt.block_on(async { aws_config::defaults(BehaviorVersion::latest()).load().await });
 

@@ -10,7 +10,9 @@
 //! Consecutive actual host observations, with a one-source-frame residual tolerance, distinguish a
 //! discontinuity from quantization/bounded drift without accumulating error from the epoch base.
 
-use std::fmt;
+use std::num::TryFromIntError;
+
+use thiserror::Error;
 
 use crate::quality::{
     CaptureEpoch, CaptureEpochReason, QualityCause, QualityClass, QualityRecord, QualityResolution,
@@ -119,8 +121,7 @@ impl EpochStart {
             .map(|base| {
                 let nanos =
                     u128::from(delta) * 1_000_000_000 / u128::from(self.format.source_rate_hz);
-                let nanos =
-                    u64::try_from(nanos).map_err(|_| AccountingError::ArithmeticOverflow)?;
+                let nanos = u64::try_from(nanos)?;
                 base.checked_add(nanos)
                     .ok_or(AccountingError::ArithmeticOverflow)
             })
@@ -186,32 +187,29 @@ struct LossRunStart {
     source_ns: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AccountingError {
+    #[error("invalid capture accounting format")]
     InvalidFormat,
+    #[error("invalid capture descriptor capacity")]
     InvalidCapacity,
+    #[error("empty capture callback")]
     EmptyCallback,
+    #[error("capture accounting arithmetic overflow")]
     ArithmeticOverflow,
+    #[error("capture epoch identifiers exhausted")]
     EpochIdExhausted,
+    #[error("capture admission descriptors remain undrained")]
     AdmissionNotDrained,
+    #[error("capture accounting is stopped")]
     Stopped,
 }
 
-impl fmt::Display for AccountingError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::InvalidFormat => "invalid capture accounting format",
-            Self::InvalidCapacity => "invalid capture descriptor capacity",
-            Self::EmptyCallback => "empty capture callback",
-            Self::ArithmeticOverflow => "capture accounting arithmetic overflow",
-            Self::EpochIdExhausted => "capture epoch identifiers exhausted",
-            Self::AdmissionNotDrained => "capture admission descriptors remain undrained",
-            Self::Stopped => "capture accounting is stopped",
-        })
+impl From<TryFromIntError> for AccountingError {
+    fn from(_: TryFromIntError) -> Self {
+        Self::ArithmeticOverflow
     }
 }
-
-impl std::error::Error for AccountingError {}
 
 /// Fixed callback storage: `PENDING` descriptors plus one overflow summary, one resynchronizing
 /// epoch and one admitted audio descriptor. Construction and every method below allocate nothing.
@@ -341,8 +339,7 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
                     * 1_000_000_000
                     + u128::from(host_remainder);
                 let rate = u128::from(input.format.source_rate_hz);
-                let duration = u64::try_from(numerator / rate)
-                    .map_err(|_| AccountingError::ArithmeticOverflow)?;
+                let duration = u64::try_from(numerator / rate)?;
                 offset
                     .checked_add(duration)
                     .map(|next| (next, (numerator % rate) as u64))
@@ -615,8 +612,7 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
         }
         if let Some(jump) = jump {
             if jump > 0 {
-                let missing =
-                    u64::try_from(jump).map_err(|_| AccountingError::ArithmeticOverflow)?;
+                let missing = u64::try_from(jump)?;
                 let end = self
                     .next_frame
                     .checked_add(missing)
@@ -939,8 +935,7 @@ impl FractionalFrameMapper {
     pub fn push(&mut self, frames: u64) -> Result<u64, AccountingError> {
         let numerator =
             u128::from(frames) * u128::from(self.retained_rate_hz) + u128::from(self.remainder);
-        let mapped = u64::try_from(numerator / u128::from(self.source_rate_hz))
-            .map_err(|_| AccountingError::ArithmeticOverflow)?;
+        let mapped = u64::try_from(numerator / u128::from(self.source_rate_hz))?;
         let remainder = (numerator % u128::from(self.source_rate_hz)) as u64;
         let source_frames = self
             .source_frames
@@ -1542,7 +1537,9 @@ mod tests {
                 .iter()
                 .filter_map(|descriptor| match descriptor {
                     CaptureDescriptor::Overflow(overflow) => Some(overflow.omitted_source_spans),
-                    _ => None,
+                    CaptureDescriptor::Epoch(_)
+                    | CaptureDescriptor::Loss(_)
+                    | CaptureDescriptor::Audio(_) => None,
                 })
                 .sum();
             assert_eq!(omitted, 1);
@@ -1705,7 +1702,9 @@ mod tests {
             .iter()
             .find_map(|descriptor| match descriptor {
                 CaptureDescriptor::Epoch(epoch) => Some(epoch),
-                _ => None,
+                CaptureDescriptor::Loss(_)
+                | CaptureDescriptor::Overflow(_)
+                | CaptureDescriptor::Audio(_) => None,
             })
             .unwrap();
         assert_eq!(epoch.source_start_ns, None);
@@ -1713,7 +1712,9 @@ mod tests {
             .iter()
             .find_map(|descriptor| match descriptor {
                 CaptureDescriptor::Overflow(overflow) => Some(overflow),
-                _ => None,
+                CaptureDescriptor::Epoch(_)
+                | CaptureDescriptor::Loss(_)
+                | CaptureDescriptor::Audio(_) => None,
             })
             .unwrap();
         assert_eq!(overflow.omitted_source_spans, 1);
@@ -1958,7 +1959,9 @@ mod tests {
                 .iter()
                 .find_map(|descriptor| match descriptor {
                     CaptureDescriptor::Loss(loss) => Some(loss),
-                    _ => None,
+                    CaptureDescriptor::Epoch(_)
+                    | CaptureDescriptor::Overflow(_)
+                    | CaptureDescriptor::Audio(_) => None,
                 })
                 .unwrap();
             assert_ne!(loss.epoch, 0);
@@ -1966,7 +1969,10 @@ mod tests {
                 .iter()
                 .find_map(|descriptor| match descriptor {
                     CaptureDescriptor::Epoch(epoch) if epoch.id == loss.epoch => Some(epoch),
-                    _ => None,
+                    CaptureDescriptor::Epoch(_)
+                    | CaptureDescriptor::Loss(_)
+                    | CaptureDescriptor::Overflow(_)
+                    | CaptureDescriptor::Audio(_) => None,
                 })
                 .unwrap();
             assert_eq!(epoch.source_frame_base, 200);
@@ -2149,7 +2155,9 @@ mod tests {
             .iter()
             .find_map(|descriptor| match descriptor {
                 CaptureDescriptor::Epoch(epoch) => Some(epoch),
-                _ => None,
+                CaptureDescriptor::Loss(_)
+                | CaptureDescriptor::Overflow(_)
+                | CaptureDescriptor::Audio(_) => None,
             })
             .unwrap();
         assert_eq!(epoch.source_start_ns, None);

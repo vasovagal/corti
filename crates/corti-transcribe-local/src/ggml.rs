@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
 
 use crate::asr::DecodedRegion;
-use anyhow::{Context, Result, ensure};
+use crate::error::GgmlError;
 use corti_transcribe::decode::{DecodeErrorCategory, RegionStatus};
 use corti_transcribe::segment::Word;
 use transcribe_cpp::{
@@ -35,15 +35,13 @@ static QUIET_NATIVE_LOGS: Once = Once::new();
 /// Resolve the GGUF to load: the explicit override, else `<model_dir>/`[`DEFAULT_GGUF_FILE`], failing
 /// with the one-line download command when the file is missing (mirrors `models::discover`'s
 /// actionable-error contract; spike-era manual fetch, no `fetch-models.sh` entry yet).
-pub fn resolve_gguf(override_path: Option<PathBuf>, model_dir: &Path) -> Result<PathBuf> {
+pub fn resolve_gguf(
+    override_path: Option<PathBuf>,
+    model_dir: &Path,
+) -> Result<PathBuf, GgmlError> {
     let path = override_path.unwrap_or_else(|| model_dir.join(DEFAULT_GGUF_FILE));
     if !path.is_file() {
-        anyhow::bail!(
-            "ggml ASR model not found at {}\n\nDownload it in Corti Settings → Models, or run:\n  curl -L --create-dirs -o {} \\\n    {}",
-            path.display(),
-            path.display(),
-            DEFAULT_GGUF_URL,
-        );
+        return Err(GgmlError::ModelNotFound(path));
     }
     Ok(path)
 }
@@ -61,11 +59,10 @@ impl GgmlAsr {
     /// Load the GGUF with required Metal (no silent CPU fallback) and open a session. Logged like the
     /// sherpa `model loaded` lines (issue #76), including the actual Metal device — the load-bearing fact
     /// for the ADR 0011 benchmark.
-    pub fn load(gguf: &Path, num_threads: i32) -> Result<Self> {
-        ensure!(
-            num_threads > 0,
-            "transcribe.cpp thread count must be positive"
-        );
+    pub fn load(gguf: &Path, num_threads: i32) -> Result<Self, GgmlError> {
+        if num_threads <= 0 {
+            return Err(GgmlError::InvalidThreadCount);
+        }
         QUIET_NATIVE_LOGS.call_once(transcribe_cpp::disable_logging);
 
         let started = std::time::Instant::now();
@@ -76,21 +73,26 @@ impl GgmlAsr {
                 ..ModelOptions::default()
             },
         )
-        .with_context(|| format!("loading GGUF model {} with Metal", gguf.display()))?;
+        .map_err(|source| GgmlError::Load {
+            path: gguf.to_path_buf(),
+            source,
+        })?;
         let arch = model.arch();
         let variant = model.variant();
-        ensure!(
-            arch == "parakeet" && variant == "tdt-0.6b-v3",
-            "GGUF model {} is {arch}/{variant}, expected parakeet/tdt-0.6b-v3",
-            gguf.display()
-        );
+        if arch != "parakeet" || variant != "tdt-0.6b-v3" {
+            return Err(GgmlError::UnexpectedModel {
+                path: gguf.to_path_buf(),
+                arch,
+                variant,
+            });
+        }
         let backend = model.backend();
         let session = model
             .session_with(&SessionOptions {
                 n_threads: num_threads,
                 ..SessionOptions::default()
             })
-            .context("opening a transcribe.cpp session")?;
+            .map_err(GgmlError::OpenSession)?;
         tracing::info!(
             target: "corti::transcribe::local",
             model = "parakeet-ggml",

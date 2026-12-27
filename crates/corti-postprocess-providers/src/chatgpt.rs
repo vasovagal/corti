@@ -5,6 +5,7 @@
 //! application's credentials. The application injects a private credential store (the production app uses
 //! one non-synchronizing macOS Keychain item) and receives only secret-free readiness/display state.
 
+use std::sync::{MutexGuard, PoisonError};
 use std::{
     collections::HashSet,
     fmt,
@@ -30,6 +31,7 @@ use thiserror::Error;
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::cause::coded;
 use crate::{
     common::{
         DISCARD_EVENT_SINK, DirectAdapterOptions, SendFailure, TextCollector, Timing,
@@ -280,7 +282,7 @@ impl StoredCredentials {
     fn request_credential(&self) -> Result<ChatGptRequestCredential, ChatGptAuthError> {
         Ok(ChatGptRequestCredential {
             access: AccessToken::new(self.access.clone())
-                .map_err(|_| ChatGptAuthError::Protocol)?,
+                .map_err(|error| coded(&error, ChatGptAuthError::Protocol))?,
             account_id: SecretString::new(self.account_id.clone()),
         })
     }
@@ -347,7 +349,7 @@ impl ChatGptSubscriptionAuth {
     }
 
     pub fn credential_state(&self) -> CredentialState {
-        let state = self.inner.state.lock().unwrap();
+        let state = lock(&self.inner.state);
         if let Some(pending) = state.pending.as_ref() {
             return CredentialState::DeviceAuthorization {
                 verification_url: CHATGPT_DEVICE_VERIFICATION_URL.to_owned(),
@@ -364,7 +366,11 @@ impl ChatGptSubscriptionAuth {
                 .is_some_and(|at| self.inner.clock.unix_seconds() >= at);
         let status = match state.status {
             AuthStatus::Error(_) if retry_due => AuthStatus::Normal,
-            other => other,
+            other @ (AuthStatus::Normal
+            | AuthStatus::Resolving
+            | AuthStatus::Refreshing
+            | AuthStatus::Rejected
+            | AuthStatus::Error(_)) => other,
         };
         match status {
             AuthStatus::Resolving => CredentialState::Resolving,
@@ -385,9 +391,9 @@ impl ChatGptSubscriptionAuth {
     }
 
     pub fn start_device_login(&self) -> Result<ChatGptDeviceAuthorization, ChatGptAuthError> {
-        let _operation = self.inner.operation.lock().unwrap();
+        let _operation = lock(&self.inner.operation);
         {
-            let mut state = self.inner.state.lock().unwrap();
+            let mut state = lock(&self.inner.state);
             if state.pending.is_some() {
                 return Err(ChatGptAuthError::Busy);
             }
@@ -409,7 +415,7 @@ impl ChatGptSubscriptionAuth {
                     user_code: user_code.clone(),
                     login_id: login_id.clone(),
                 };
-                let mut state = self.inner.state.lock().unwrap();
+                let mut state = lock(&self.inner.state);
                 state.pending = Some(PendingLogin {
                     device_auth_id,
                     user_code,
@@ -431,11 +437,11 @@ impl ChatGptSubscriptionAuth {
         let body = json_bytes_auth(&json!({"client_id": CLIENT_ID}))?;
         let response = self.send(
             HttpRequest::new(HttpMethod::Post, parse_fixed_url(DEVICE_CODE_URL)?)
-                .map_err(|_| ChatGptAuthError::Protocol)?
+                .map_err(|error| coded(&error, ChatGptAuthError::Protocol))?
                 .with_public_header("accept", "application/json")
-                .map_err(|_| ChatGptAuthError::Protocol)?
+                .map_err(|error| coded(&error, ChatGptAuthError::Protocol))?
                 .with_public_header("content-type", "application/json")
-                .map_err(|_| ChatGptAuthError::Protocol)?
+                .map_err(|error| coded(&error, ChatGptAuthError::Protocol))?
                 .with_json_body(body)
                 .with_timeout(AUTH_REQUEST_TIMEOUT),
         )?;
@@ -446,7 +452,7 @@ impl ChatGptSubscriptionAuth {
             return Err(auth_status_error(status));
         }
         let parsed = serde_json::from_slice::<DeviceCodeResponse>(&bytes)
-            .map_err(|_| ChatGptAuthError::Protocol);
+            .map_err(|error| coded(&error, ChatGptAuthError::Protocol));
         bytes.zeroize();
         let parsed = parsed?;
         if parsed.device_auth_id.trim().is_empty()
@@ -461,10 +467,7 @@ impl ChatGptSubscriptionAuth {
     }
 
     pub fn poll_interval(&self, login_id: &str) -> Result<Duration, ChatGptAuthError> {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
+        lock(&self.inner.state)
             .pending
             .as_ref()
             .filter(|pending| pending.login_id == login_id)
@@ -473,10 +476,7 @@ impl ChatGptSubscriptionAuth {
     }
 
     pub fn current_login_id(&self) -> Result<String, ChatGptAuthError> {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
+        lock(&self.inner.state)
             .pending
             .as_ref()
             .map(|pending| pending.login_id.clone())
@@ -484,9 +484,9 @@ impl ChatGptSubscriptionAuth {
     }
 
     pub fn poll_device_login(&self, login_id: &str) -> Result<ChatGptLoginPoll, ChatGptAuthError> {
-        let _operation = self.inner.operation.lock().unwrap();
+        let _operation = lock(&self.inner.operation);
         let (device_auth_id, user_code, expires_at_micros) = {
-            let state = self.inner.state.lock().unwrap();
+            let state = lock(&self.inner.state);
             let pending = state
                 .pending
                 .as_ref()
@@ -509,11 +509,11 @@ impl ChatGptSubscriptionAuth {
         }))?;
         let response = match self.send(
             HttpRequest::new(HttpMethod::Post, parse_fixed_url(DEVICE_TOKEN_URL)?)
-                .map_err(|_| ChatGptAuthError::Protocol)?
+                .map_err(|error| coded(&error, ChatGptAuthError::Protocol))?
                 .with_public_header("accept", "application/json")
-                .map_err(|_| ChatGptAuthError::Protocol)?
+                .map_err(|error| coded(&error, ChatGptAuthError::Protocol))?
                 .with_public_header("content-type", "application/json")
-                .map_err(|_| ChatGptAuthError::Protocol)?
+                .map_err(|error| coded(&error, ChatGptAuthError::Protocol))?
                 .with_json_body(body)
                 .with_timeout(AUTH_REQUEST_TIMEOUT),
         ) {
@@ -528,7 +528,7 @@ impl ChatGptSubscriptionAuth {
         let mut bytes = read_auth_body(response)?;
         if (200..300).contains(&status) {
             let parsed = serde_json::from_slice::<DeviceAuthorizationResponse>(&bytes)
-                .map_err(|_| ChatGptAuthError::Protocol);
+                .map_err(|error| coded(&error, ChatGptAuthError::Protocol));
             bytes.zeroize();
             let mut parsed = parsed?;
             if parsed.authorization_code.is_empty() || parsed.code_verifier.is_empty() {
@@ -577,8 +577,8 @@ impl ChatGptSubscriptionAuth {
     }
 
     pub fn cancel_device_login(&self, login_id: &str) -> Result<(), ChatGptAuthError> {
-        let _operation = self.inner.operation.lock().unwrap();
-        let mut state = self.inner.state.lock().unwrap();
+        let _operation = lock(&self.inner.operation);
+        let mut state = lock(&self.inner.state);
         if state
             .pending
             .as_ref()
@@ -592,35 +592,35 @@ impl ChatGptSubscriptionAuth {
     }
 
     pub fn sign_out(&self) -> Result<(), ChatGptAuthError> {
-        let _operation = self.inner.operation.lock().unwrap();
+        let _operation = lock(&self.inner.operation);
         self.inner
             .store
             .clear()
-            .map_err(|_| ChatGptAuthError::Store)?;
-        *self.inner.state.lock().unwrap() = AuthState::default();
+            .map_err(|error| coded(&error, ChatGptAuthError::Store))?;
+        *lock(&self.inner.state) = AuthState::default();
         Ok(())
     }
 
     /// Opaque, account-specific scope identity for cache/request fencing. The account id itself never leaves
     /// this module; switching ChatGPT accounts necessarily yields a different local scope.
     pub fn connection_scope_id(&self) -> Result<ConnectionScopeId, ChatGptAuthError> {
-        let state = self.inner.state.lock().unwrap();
+        let state = lock(&self.inner.state);
         let credentials = state.credentials.as_ref().ok_or(ChatGptAuthError::Absent)?;
         let mut digest = Sha256::new();
         digest.update(b"corti-chatgpt-scope-v1\0");
         digest.update(credentials.account_id.as_bytes());
         let value = URL_SAFE_NO_PAD.encode(digest.finalize());
         ConnectionScopeId::new(format!("chatgpt-v1-{value}"))
-            .map_err(|_| ChatGptAuthError::Protocol)
+            .map_err(|error| coded(&error, ChatGptAuthError::Protocol))
     }
 
     fn request_credential(
         &self,
         force_refresh: bool,
     ) -> Result<ChatGptRequestCredential, ChatGptAuthError> {
-        let _operation = self.inner.operation.lock().unwrap();
+        let _operation = lock(&self.inner.operation);
         let needs_refresh = {
-            let state = self.inner.state.lock().unwrap();
+            let state = lock(&self.inner.state);
             if state.pending.is_some() || state.status == AuthStatus::Resolving {
                 return Err(ChatGptAuthError::Busy);
             }
@@ -636,7 +636,7 @@ impl ChatGptSubscriptionAuth {
         };
         if needs_refresh {
             let (refresh, expected_account) = {
-                let mut state = self.inner.state.lock().unwrap();
+                let mut state = lock(&self.inner.state);
                 state.status = AuthStatus::Refreshing;
                 let credentials = state.credentials.as_ref().ok_or(ChatGptAuthError::Absent)?;
                 (
@@ -658,7 +658,7 @@ impl ChatGptSubscriptionAuth {
                 }
             }
         }
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = lock(&self.inner.state);
         state.status = AuthStatus::Normal;
         state
             .credentials
@@ -695,11 +695,11 @@ impl ChatGptSubscriptionAuth {
         let mut body = serializer.finish().into_bytes();
         let response = self.send(
             HttpRequest::new(HttpMethod::Post, parse_fixed_url(TOKEN_URL)?)
-                .map_err(|_| ChatGptAuthError::Protocol)?
+                .map_err(|error| coded(&error, ChatGptAuthError::Protocol))?
                 .with_public_header("accept", "application/json")
-                .map_err(|_| ChatGptAuthError::Protocol)?
+                .map_err(|error| coded(&error, ChatGptAuthError::Protocol))?
                 .with_public_header("content-type", "application/x-www-form-urlencoded")
-                .map_err(|_| ChatGptAuthError::Protocol)?
+                .map_err(|error| coded(&error, ChatGptAuthError::Protocol))?
                 .with_body(std::mem::take(&mut body))
                 .with_timeout(AUTH_REQUEST_TIMEOUT),
         );
@@ -716,8 +716,8 @@ impl ChatGptSubscriptionAuth {
                 auth_status_error(status)
             });
         }
-        let parsed =
-            serde_json::from_slice::<TokenResponse>(&bytes).map_err(|_| ChatGptAuthError::Protocol);
+        let parsed = serde_json::from_slice::<TokenResponse>(&bytes)
+            .map_err(|error| coded(&error, ChatGptAuthError::Protocol));
         bytes.zeroize();
         let mut parsed = parsed?;
         if parsed.access_token.is_empty()
@@ -745,7 +745,7 @@ impl ChatGptSubscriptionAuth {
         let persisted = persist_credentials(self.inner.store.as_ref(), &credentials);
         let durable = persisted.is_ok();
         {
-            let mut state = self.inner.state.lock().unwrap();
+            let mut state = lock(&self.inner.state);
             state.credentials = Some(credentials);
             state.credentials_durable = durable;
             state.pending = None;
@@ -766,7 +766,7 @@ impl ChatGptSubscriptionAuth {
     }
 
     fn backoff_pending(&self) {
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = lock(&self.inner.state);
         if let Some(pending) = state.pending.as_mut() {
             pending.interval = pending
                 .interval
@@ -776,7 +776,7 @@ impl ChatGptSubscriptionAuth {
     }
 
     fn finish_login_without_credential(&self, status: AuthStatus) {
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = lock(&self.inner.state);
         state.pending = None;
         state.status = if state.credentials.is_some() {
             AuthStatus::Normal
@@ -786,7 +786,7 @@ impl ChatGptSubscriptionAuth {
     }
 
     fn record_login_error(&self, error: ChatGptAuthError) {
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = lock(&self.inner.state);
         state.pending = None;
         state.status = if state.credentials.is_some() {
             AuthStatus::Normal
@@ -799,7 +799,7 @@ impl ChatGptSubscriptionAuth {
 
     fn record_auth_error(&self, error: ChatGptAuthError) {
         let now = self.inner.clock.unix_seconds();
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = lock(&self.inner.state);
         state.pending = None;
         state.status = if error == ChatGptAuthError::Rejected {
             state.error_retry_after_unix = None;
@@ -813,15 +813,12 @@ impl ChatGptSubscriptionAuth {
     }
 
     fn mark_rejected(&self) {
-        self.inner.state.lock().unwrap().status = AuthStatus::Rejected;
+        lock(&self.inner.state).status = AuthStatus::Rejected;
     }
 
     fn send(&self, request: HttpRequest) -> Result<HttpResponse, ChatGptAuthError> {
         let cancel = CancellationToken::new();
-        self.inner
-            .transport
-            .lock()
-            .unwrap()
+        lock(&self.inner.transport)
             .send(&request, &cancel)
             .map_err(|error| match error.kind {
                 TransportErrorKind::Timeout => ChatGptAuthError::Timeout,
@@ -836,11 +833,14 @@ impl ChatGptSubscriptionAuth {
 fn load_credentials(
     store: &dyn ChatGptCredentialStore,
 ) -> Result<Option<StoredCredentials>, ChatGptAuthError> {
-    let Some(mut document) = store.load().map_err(|_| ChatGptAuthError::Store)? else {
+    let Some(mut document) = store
+        .load()
+        .map_err(|error| coded(&error, ChatGptAuthError::Store))?
+    else {
         return Ok(None);
     };
     let parsed = serde_json::from_slice::<StoredCredentials>(&document)
-        .map_err(|_| ChatGptAuthError::Protocol);
+        .map_err(|error| coded(&error, ChatGptAuthError::Protocol));
     document.zeroize();
     let credentials = parsed?;
     credentials.validate()?;
@@ -851,8 +851,11 @@ fn persist_credentials(
     store: &dyn ChatGptCredentialStore,
     credentials: &StoredCredentials,
 ) -> Result<(), ChatGptAuthError> {
-    let mut document = serde_json::to_vec(credentials).map_err(|_| ChatGptAuthError::Protocol)?;
-    let saved = store.save(&document).map_err(|_| ChatGptAuthError::Store);
+    let mut document = serde_json::to_vec(credentials)
+        .map_err(|error| coded(&error, ChatGptAuthError::Protocol))?;
+    let saved = store
+        .save(&document)
+        .map_err(|error| coded(&error, ChatGptAuthError::Store));
     document.zeroize();
     saved
 }
@@ -861,7 +864,7 @@ fn parse_poll_interval(value: &Value) -> Result<Duration, ChatGptAuthError> {
     let seconds = match value {
         Value::Number(number) => number.as_f64(),
         Value::String(string) => string.trim().parse::<f64>().ok(),
-        _ => None,
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
     }
     .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
     .ok_or(ChatGptAuthError::Protocol)?;
@@ -902,7 +905,7 @@ fn read_auth_body(mut response: HttpResponse) -> Result<Vec<u8>, ChatGptAuthErro
 }
 
 fn json_bytes_auth(value: &Value) -> Result<Vec<u8>, ChatGptAuthError> {
-    serde_json::to_vec(value).map_err(|_| ChatGptAuthError::Protocol)
+    serde_json::to_vec(value).map_err(|error| coded(&error, ChatGptAuthError::Protocol))
 }
 
 fn oauth_error_code(body: &[u8]) -> Option<String> {
@@ -912,7 +915,7 @@ fn oauth_error_code(body: &[u8]) -> Option<String> {
             .get("code")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
-        _ => None,
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => None,
     }
 }
 
@@ -920,8 +923,9 @@ fn extract_account_id(access: &str) -> Result<String, ChatGptAuthError> {
     let payload = access.split('.').nth(1).ok_or(ChatGptAuthError::Protocol)?;
     let mut bytes = URL_SAFE_NO_PAD
         .decode(payload)
-        .map_err(|_| ChatGptAuthError::Protocol)?;
-    let parsed = serde_json::from_slice::<Value>(&bytes).map_err(|_| ChatGptAuthError::Protocol);
+        .map_err(|error| coded(&error, ChatGptAuthError::Protocol))?;
+    let parsed = serde_json::from_slice::<Value>(&bytes)
+        .map_err(|error| coded(&error, ChatGptAuthError::Protocol));
     bytes.zeroize();
     parsed?
         .get(JWT_AUTH_CLAIM)
@@ -933,7 +937,7 @@ fn extract_account_id(access: &str) -> Result<String, ChatGptAuthError> {
 }
 
 fn parse_fixed_url(value: &str) -> Result<Url, ChatGptAuthError> {
-    let url = Url::parse(value).map_err(|_| ChatGptAuthError::Protocol)?;
+    let url = Url::parse(value).map_err(|error| coded(&error, ChatGptAuthError::Protocol))?;
     if url.scheme() != "https" || url.host_str().is_none() {
         return Err(ChatGptAuthError::Protocol);
     }
@@ -1068,8 +1072,8 @@ impl ChatGptSubscriptionAdapter {
             deadline,
             &*self.clock,
         )?;
-        let listing: ChatGptModelList =
-            serde_json::from_slice(&bytes).map_err(|_| ErrorCode::MalformedOutput)?;
+        let listing: ChatGptModelList = serde_json::from_slice(&bytes)
+            .map_err(|error| coded(&error, ErrorCode::MalformedOutput))?;
         let descriptor = KnownTransport::ChatGptSubscription.descriptor();
         let mut seen = HashSet::new();
         let mut models = Vec::new();
@@ -1092,7 +1096,8 @@ impl ChatGptSubscriptionAdapter {
                 provider: descriptor.provider.clone(),
                 transport: descriptor.transport.clone(),
                 support_tier: SupportTier::Experimental,
-                exact_model_id: ModelId::new(model.slug).map_err(|_| ErrorCode::MalformedOutput)?,
+                exact_model_id: ModelId::new(model.slug)
+                    .map_err(|error| coded(&error, ErrorCode::MalformedOutput))?,
                 account_scoped_available: true,
                 region: None,
                 max_context_tokens: context,
@@ -1129,9 +1134,9 @@ impl ChatGptSubscriptionAdapter {
         let now = self.clock.monotonic_micros();
         let wire = authenticated_request(
             HttpRequest::new(HttpMethod::Get, url)
-                .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+                .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
                 .with_public_header("accept", "application/json")
-                .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+                .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
                 .with_timeout(request_timeout(deadline, now)?),
             credential,
         )?;
@@ -1407,7 +1412,7 @@ fn authenticated_request(
         .and_then(|request| {
             request.with_public_header("user-agent", format!("corti/{}", env!("CARGO_PKG_VERSION")))
         })
-        .map_err(|_| ErrorCode::Internal.into())
+        .map_err(|error| coded(&error, ErrorCode::Internal).into())
 }
 
 fn build_chatgpt_wire(
@@ -1420,13 +1425,13 @@ fn build_chatgpt_wire(
         HttpMethod::Post,
         parse_fixed_url(RESPONSES_URL).map_err(|error| error.error_code())?,
     )
-    .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+    .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
     .with_public_header("accept", "text/event-stream")
-    .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+    .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
     .with_public_header("content-type", "application/json")
-    .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+    .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
     .with_public_header("openai-beta", "responses=experimental")
-    .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+    .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
     .with_json_body(body)
     .with_timeout(timeout);
     authenticated_request(request, credential)
@@ -1568,21 +1573,25 @@ impl ChatGptStreamState {
             return Ok(());
         }
         let envelope: ChatGptEnvelope = serde_json::from_str(&event.data)
-            .map_err(|_| ExecFailure::new(ErrorCode::MalformedOutput, true))?;
+            .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true))?;
         if self.completed {
             return Err(ExecFailure::new(ErrorCode::MalformedOutput, true));
         }
         match envelope.kind.as_str() {
             "response.output_text.delta" => {
-                let payload: ChatGptTextDelta = serde_json::from_str(&event.data)
-                    .map_err(|_| ExecFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: ChatGptTextDelta =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 self.text
                     .push(&payload.delta, request, sink, clock)
                     .map_err(|error| ExecFailure::new(error.code, true))?;
             }
             "response.completed" => {
-                let payload: ChatGptCompleted = serde_json::from_str(&event.data)
-                    .map_err(|_| ExecFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: ChatGptCompleted =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if !crate::common::served_model_matches(
                     &payload.response.model,
                     request.model.as_str(),
@@ -1608,7 +1617,7 @@ impl ChatGptStreamState {
             }
             "response.failed" | "response.incomplete" | "error" => {
                 let payload: ChatGptFailure = serde_json::from_str(&event.data)
-                    .map_err(|_| ExecFailure::new(ErrorCode::Provider, true))?;
+                    .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Provider), true))?;
                 let code = if envelope.kind == "response.incomplete" {
                     ErrorCode::MalformedOutput
                 } else {
@@ -1643,7 +1652,7 @@ fn normalize_chatgpt_usage(usage: ChatGptUsage) -> Result<NormalizedUsage, Error
         reasoning_tokens: usage.output_tokens_details.reasoning_tokens,
         usage_complete: complete,
     })
-    .map_err(|_| ErrorCode::MalformedOutput)
+    .map_err(|error| coded(&error, ErrorCode::MalformedOutput))
 }
 
 fn chatgpt_error_code(code: Option<&str>) -> ErrorCode {
@@ -1740,6 +1749,10 @@ impl ExecFailure {
         self.dispatched = true;
         self
     }
+}
+
+fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -1883,10 +1896,10 @@ mod tests {
         let clock = Arc::new(TestClock::new(1_000));
         let auth = ChatGptSubscriptionAuth::new(
             Box::new(ScriptedTransport {
-                responses: responses.clone(),
-                requests: requests.clone(),
+                responses: Arc::clone(&responses),
+                requests: Arc::clone(&requests),
             }),
-            clock.clone(),
+            Arc::<TestClock>::clone(&clock),
             store,
         );
         assert!(matches!(
@@ -1981,10 +1994,10 @@ mod tests {
         let auth = ChatGptSubscriptionAuth::new(
             Box::new(ScriptedTransport {
                 responses,
-                requests: requests.clone(),
+                requests: Arc::clone(&requests),
             }),
             clock,
-            store.clone(),
+            Arc::<MemoryStore>::clone(&store),
         );
 
         let display = auth.start_device_login().unwrap();
@@ -2242,10 +2255,10 @@ mod tests {
         let auth = ChatGptSubscriptionAuth::new(
             Box::new(ScriptedTransport {
                 responses,
-                requests: requests.clone(),
+                requests: Arc::clone(&requests),
             }),
             Arc::new(TestClock::new(1_000)),
-            store.clone(),
+            Arc::<MemoryStore>::clone(&store),
         );
 
         drop(auth.request_credential(true).unwrap());
@@ -2282,7 +2295,7 @@ mod tests {
                 requests: Arc::new(Mutex::new(Vec::new())),
             }),
             Arc::new(TestClock::new(1_000)),
-            store.clone(),
+            Arc::<MemoryStore>::clone(&store),
         );
         assert!(matches!(
             auth.request_credential(true),

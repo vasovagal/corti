@@ -10,6 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::{DigestKey, KeyedFingerprint};
 
 pub const WORD_BANK_SCHEMA: u32 = 1;
+const EMPTY_CONTENT_DIGEST: &str = "Z4gqmNQztLGLII66RQKRqaKjjYE__bK2jNUIJqoNwK8";
 pub const MAX_WORD_BANK_ENTRY_SCALARS: usize = 128;
 pub const MAX_WORD_BANK_ENTRIES: usize = 5_000;
 pub const MAX_WORD_BANK_BYTES: usize = 256 * 1024;
@@ -38,8 +39,8 @@ pub enum WordBankError {
     EntryNotFound,
     #[error("edited entry conflicts with another case-fold-equivalent entry")]
     DuplicateEdit,
-    #[error("canonical word-bank serialization failed")]
-    Serialization,
+    #[error("canonical word-bank serialization failed: {0:?}")]
+    Serialization(serde_json::error::Category),
 }
 
 /// Normalize one display spelling using the authoritative word-bank rules.
@@ -124,8 +125,12 @@ impl Default for WordBankDocument {
 
 impl WordBankDocument {
     pub fn empty() -> Self {
-        // Serialization of a fixed, in-memory struct cannot fail.
-        Self::from_entries(0, std::iter::empty::<&str>()).expect("empty word bank is valid")
+        Self {
+            schema: WORD_BANK_SCHEMA,
+            revision: 0,
+            entries: Vec::new(),
+            content_digest: EMPTY_CONTENT_DIGEST.to_owned(),
+        }
     }
 
     pub fn from_entries<I, S>(revision: u64, entries: I) -> Result<Self, WordBankError>
@@ -155,7 +160,7 @@ impl WordBankDocument {
 
     /// Canonical JSON in fixed field order: schema, revision, entries, content_digest.
     pub fn canonical_json(&self) -> Result<Vec<u8>, WordBankError> {
-        serde_json::to_vec(self).map_err(|_| WordBankError::Serialization)
+        serde_json::to_vec(self).map_err(|error| WordBankError::Serialization(error.classify()))
     }
 
     /// HMAC-derived external fingerprint. The raw content digest is intentionally not returned here.
@@ -338,7 +343,7 @@ fn canonical_content_json(entries: &[String]) -> Result<Vec<u8>, WordBankError> 
         schema: WORD_BANK_SCHEMA,
         entries,
     })
-    .map_err(|_| WordBankError::Serialization)
+    .map_err(|error| WordBankError::Serialization(error.classify()))
 }
 
 fn digest_entries(entries: &[String]) -> Result<String, WordBankError> {
@@ -389,6 +394,14 @@ impl<'de> Deserialize<'de> for WordBankDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_empty_bank_is_the_one_its_own_constructor_builds() {
+        assert_eq!(
+            WordBankDocument::empty(),
+            WordBankDocument::from_entries(0, std::iter::empty::<&str>()).unwrap()
+        );
+    }
 
     #[test]
     fn normalization_is_nfc_trimmed_and_unicode_whitespace_collapsed() {

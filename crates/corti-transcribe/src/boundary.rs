@@ -5,34 +5,28 @@
 //! been pushed and drained. Ordinary natural filing must preserve native VAD/resampler state. The
 //! supported fixed source-rate range here is 8–192 kHz; this is not an arbitrary-rate proof.
 
-use std::{fmt, time::Duration};
+use std::num::TryFromIntError;
+use std::time::Duration;
+
+use thiserror::Error;
 
 const MAX_ADMISSION_FRAMES: u64 = 4096;
 const MAX_SPEECH_AND_SLACK: Duration = Duration::from_secs(21);
 
 /// Invalid inputs fail before changing a due latch or selected fence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum BoundaryError {
+    #[error("boundary source rate must be between 8000 and 192000 Hz")]
     UnsupportedRate,
+    #[error("boundary window must contain at least one source frame")]
     EmptyWindow,
+    #[error("boundary frame arithmetic overflow")]
     Overflow,
+    #[error("invalid boundary source observation")]
     InvalidObservation,
+    #[error("text cap cannot select an empty source window")]
     EmptyTextCut,
 }
-
-impl fmt::Display for BoundaryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::UnsupportedRate => "boundary source rate must be between 8000 and 192000 Hz",
-            Self::EmptyWindow => "boundary window must contain at least one source frame",
-            Self::Overflow => "boundary frame arithmetic overflow",
-            Self::InvalidObservation => "invalid boundary source observation",
-            Self::EmptyTextCut => "text cap cannot select an empty source window",
-        })
-    }
-}
-
-impl std::error::Error for BoundaryError {}
 
 /// Inclusive range of admissible source-frame cuts, not an audio span or word timestamps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +174,7 @@ impl BoundaryPolicy {
                 .ok_or(BoundaryError::Overflow)?
                 .div_ceil(1_000_000_000),
         )
-        .map_err(|_| BoundaryError::Overflow)?;
+        .map_err(|TryFromIntError { .. }| BoundaryError::Overflow)?;
         let nominal_end = start_frame
             .checked_add(nominal_frames)
             .ok_or(BoundaryError::Overflow)?;
@@ -693,7 +687,7 @@ mod tests {
                 delivery_complete,
                 reset_for_maintenance: true,
             },
-            admit => admit,
+            BoundaryStep::Admit { .. } => step,
         }
     }
 

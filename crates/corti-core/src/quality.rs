@@ -4,10 +4,12 @@
 //! snapshot merging belong off the audio callback; these vectors are not a HAL event queue.
 
 use std::fmt;
+use std::num::TryFromIntError;
 
 use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use thiserror::Error;
 
 use crate::quality_activity::QualityActivity;
 
@@ -68,7 +70,7 @@ impl CaptureEpoch {
         self.source_start_ns
             .map(|base| {
                 let nanos = u128::from(delta) * 1_000_000_000 / u128::from(self.source_rate_hz);
-                let nanos = u64::try_from(nanos).map_err(|_| QualityError::ArithmeticOverflow)?;
+                let nanos = u64::try_from(nanos)?;
                 base.checked_add(nanos)
                     .ok_or(QualityError::ArithmeticOverflow)
             })
@@ -84,7 +86,7 @@ impl CaptureEpoch {
             .ok_or(QualityError::InvalidInterval)?;
         let frames =
             u128::from(delta) * u128::from(self.retained_rate_hz) / u128::from(self.source_rate_hz);
-        let frames = u64::try_from(frames).map_err(|_| QualityError::ArithmeticOverflow)?;
+        let frames = u64::try_from(frames)?;
         self.retained_start_frame
             .checked_add(frames)
             .ok_or(QualityError::ArithmeticOverflow)
@@ -304,48 +306,43 @@ pub enum BatchRecoveryOutcome {
     UnknownBackend,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum QualityError {
+    #[error("unsupported quality schema version")]
     UnsupportedVersion,
+    #[error("quality record capacity exceeded")]
     CapacityExceeded,
+    #[error("invalid quality sample rate")]
     InvalidRate,
+    #[error("invalid quality channel count")]
     InvalidChannels,
+    #[error("invalid quality epoch order or mapping")]
     InvalidEpochOrder,
+    #[error("conflicting quality epoch")]
     ConflictingEpoch,
+    #[error("unknown quality epoch")]
     UnknownEpoch,
+    #[error("unknown source availability after quality accounting overflow")]
     UnknownAvailability,
+    #[error("invalid quality interval")]
     InvalidInterval,
+    #[error("invalid quality cause classification")]
     InvalidClassification,
+    #[error("invalid quality resolution")]
     InvalidResolution,
+    #[error("invalid quality overflow counters")]
     InvalidOverflow,
+    #[error("invalid quality activity evidence")]
     InvalidActivity,
+    #[error("quality frame arithmetic overflow")]
     ArithmeticOverflow,
 }
 
-impl fmt::Display for QualityError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::UnsupportedVersion => "unsupported quality schema version",
-            Self::CapacityExceeded => "quality record capacity exceeded",
-            Self::InvalidRate => "invalid quality sample rate",
-            Self::InvalidChannels => "invalid quality channel count",
-            Self::InvalidEpochOrder => "invalid quality epoch order or mapping",
-            Self::ConflictingEpoch => "conflicting quality epoch",
-            Self::UnknownEpoch => "unknown quality epoch",
-            Self::UnknownAvailability => {
-                "unknown source availability after quality accounting overflow"
-            }
-            Self::InvalidInterval => "invalid quality interval",
-            Self::InvalidClassification => "invalid quality cause classification",
-            Self::InvalidResolution => "invalid quality resolution",
-            Self::InvalidOverflow => "invalid quality overflow counters",
-            Self::InvalidActivity => "invalid quality activity evidence",
-            Self::ArithmeticOverflow => "quality frame arithmetic overflow",
-        })
+impl From<TryFromIntError> for QualityError {
+    fn from(_: TryFromIntError) -> Self {
+        Self::ArithmeticOverflow
     }
 }
-
-impl std::error::Error for QualityError {}
 
 impl QualityRecord {
     /// Start an observed capture. Storage completion is a separate, durable-envelope decision.
@@ -943,6 +940,10 @@ impl<'de> Deserialize<'de> for QualityRecord {
         }
         // Derived enum/type errors can include arbitrary payload values. The record crosses durable
         // carriers whose callers report errors, so its boundary must retain only a static category.
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "the serde message can quote payload values"
+        )]
         let wire = WireRecord::deserialize(deserializer)
             .map_err(|_| de::Error::custom("invalid quality record encoding"))?;
         let record = Self {

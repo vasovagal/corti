@@ -37,7 +37,7 @@ pub use pricing::{
     PricingCatalog, PricingError, PricingQuery, RawUsage, Tariff, TariffCatalog, TariffRates,
 };
 pub use prompt::{
-    CanonicalPrompt, OUTPUT_SCHEMA_VERSION, PROMPT_TEMPLATE_VERSION, PromptCorrection,
+    CanonicalPrompt, OUTPUT_SCHEMA_VERSION, PROMPT_TEMPLATE_VERSION, PromptCorrection, PromptError,
     PromptMessage, PromptRole, PromptSection, PromptTask,
 };
 pub use validation::{

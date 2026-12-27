@@ -14,11 +14,15 @@
 //! [`recover_running`](Jobs::recover_running) at startup can simply flip `running → pending, due now`
 //! — a crash-looping job still exhausts its attempt budget instead of retrying forever.
 
+mod error;
+
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
+
+pub use error::JobsError;
+use error::{During, Result};
 
 /// Exponential backoff policy for one-shot jobs: `delay(n) = min(cap, base · 2^(n-1))`.
 #[derive(Debug, Clone, Copy)]
@@ -91,7 +95,7 @@ pub fn settled_quality(payload: &serde_json::Value) -> Result<Option<corti_core:
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(value) => serde_json::from_value(value.clone())
             .map(Some)
-            .map_err(|_| anyhow::anyhow!("invalid_recording_quality")),
+            .map_err(|error| JobsError::MalformedQuality(error.classify())),
     }
 }
 
@@ -100,21 +104,21 @@ pub fn merge_settled_quality(
     payload: &mut serde_json::Value,
     incoming: &corti_core::QualityRecord,
 ) -> Result<()> {
-    ensure!(payload.is_object(), "invalid_recording_job_payload");
-    incoming
-        .validate()
-        .map_err(|_| anyhow::anyhow!("invalid_recording_quality"))?;
+    if !payload.is_object() {
+        return Err(JobsError::InvalidPayload);
+    }
+    incoming.validate().map_err(JobsError::InvalidQuality)?;
     let merged = match settled_quality(payload)? {
         Some(mut previous) => {
             previous
                 .merge_snapshot(incoming)
-                .map_err(|_| anyhow::anyhow!("conflicting_recording_quality"))?;
+                .map_err(JobsError::ConflictingQuality)?;
             previous
         }
         None => incoming.clone(),
     };
-    let value =
-        serde_json::to_value(merged).map_err(|_| anyhow::anyhow!("invalid_recording_quality"))?;
+    let value = serde_json::to_value(merged)
+        .map_err(|error| JobsError::MalformedQuality(error.classify()))?;
     payload["settled_quality"] = value;
     Ok(())
 }
@@ -127,11 +131,10 @@ fn merge_recording_payload(
         .get("id")
         .and_then(serde_json::Value::as_str)
         .filter(|id| !id.is_empty())
-        .context("invalid_recording_job_payload")?;
-    ensure!(
-        incoming.get("id").and_then(serde_json::Value::as_str) == Some(id),
-        "conflicting_recording_job_identity"
-    );
+        .ok_or(JobsError::InvalidPayload)?;
+    if incoming.get("id").and_then(serde_json::Value::as_str) != Some(id) {
+        return Err(JobsError::ConflictingIdentity);
+    }
     settled_quality(existing)?;
     let mut merged = existing.clone();
     if let Some(quality) = settled_quality(incoming)? {
@@ -162,13 +165,12 @@ fn recording_claim(conn: &Connection, job: &ClaimedJob) -> Result<ClaimedJob> {
             params![job.id, job.kind],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
-        .context("reading recording claim")?;
-    ensure!(
-        job.period_secs.is_none() && state == "running" && attempts == job.attempts,
-        "stale_recording_claim"
-    );
-    let existing =
-        serde_json::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid_recording_job_payload"))?;
+        .during("reading recording claim")?;
+    if job.period_secs.is_some() || state != "running" || attempts != job.attempts {
+        return Err(JobsError::StaleClaim);
+    }
+    let existing = serde_json::from_str(&raw)
+        .map_err(|error| JobsError::MalformedRecordingPayload(error.classify()))?;
     let mut merged = job.clone();
     merged.payload = merge_recording_payload(&existing, &job.payload)?;
     merged.max_attempts = max_attempts;
@@ -182,7 +184,7 @@ impl<'c> Jobs<'c> {
 
     /// Create the jobs table + indexes (idempotent). Called by `corti-queue` on every open.
     pub fn ensure_schema(conn: &Connection) -> Result<()> {
-        conn.execute_batch(SCHEMA).context("creating jobs schema")
+        conn.execute_batch(SCHEMA).during("creating jobs schema")
     }
 
     /// Enqueue a one-shot job, returning its id — or `None` if an identical `(kind, payload)` job is
@@ -202,7 +204,7 @@ impl<'c> Jobs<'c> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
                 params![kind, payload.to_string(), max_attempts, fmt_utc(run_at), now],
             )
-            .context("enqueueing job")?;
+            .during("enqueueing job")?;
         Ok((n == 1).then(|| self.conn.last_insert_rowid()))
     }
 
@@ -243,10 +245,9 @@ impl<'c> Jobs<'c> {
         max_attempts: u32,
         run_at: DateTime<Utc>,
     ) -> Result<Option<i64>> {
-        ensure!(
-            !self.conn.is_autocommit(),
-            "recording_rearm_requires_transaction"
-        );
+        if self.conn.is_autocommit() {
+            return Err(JobsError::RearmOutsideTransaction);
+        }
         self.enqueue_recording_in_transaction(kind, payload, max_attempts, run_at, true)
     }
 
@@ -261,7 +262,7 @@ impl<'c> Jobs<'c> {
         let transaction = self
             .conn
             .unchecked_transaction()
-            .context("starting recording enqueue")?;
+            .during("starting recording enqueue")?;
         let inserted = Jobs::new(&transaction).enqueue_recording_in_transaction(
             kind,
             payload,
@@ -271,7 +272,7 @@ impl<'c> Jobs<'c> {
         )?;
         transaction
             .commit()
-            .context("persisting recording job origin")?;
+            .during("persisting recording job origin")?;
         Ok(inserted)
     }
 
@@ -288,7 +289,7 @@ impl<'c> Jobs<'c> {
             .get("id")
             .and_then(serde_json::Value::as_str)
             .filter(|id| !id.is_empty())
-            .context("recording job requires an identity")?;
+            .ok_or(JobsError::MissingIdentity)?;
         let existing = {
             let mut statement = self.conn.prepare("SELECT id, payload, state FROM jobs WHERE kind = ?1 AND state IN ('pending','running','failed') ORDER BY CASE WHEN state = 'failed' THEN 1 ELSE 0 END, id DESC")?;
             let mut rows = statement.query(params![kind])?;
@@ -296,11 +297,13 @@ impl<'c> Jobs<'c> {
             while let Some(row) = rows.next()? {
                 let raw: String = row.get(1)?;
                 let candidate: serde_json::Value = serde_json::from_str(&raw)
-                    .map_err(|_| anyhow::anyhow!("invalid_recording_job_payload"))?;
+                    .map_err(|error| JobsError::MalformedRecordingPayload(error.classify()))?;
                 if candidate.get("id").and_then(serde_json::Value::as_str) == Some(recording_id) {
                     let state: String = row.get(2)?;
                     if found.is_some() {
-                        ensure!(state == "failed", "conflicting_active_recording_jobs");
+                        if state != "failed" {
+                            return Err(JobsError::ConflictingActiveJobs);
+                        }
                     } else {
                         found = Some((row.get::<_, i64>(0)?, candidate, state));
                     }
@@ -317,7 +320,7 @@ impl<'c> Jobs<'c> {
                 self.conn.execute(
                     "UPDATE jobs SET payload=?2,state='pending',attempts=0,max_attempts=?3,next_run_at=?4,last_error=NULL,updated_at=?5 WHERE id=?1",
                     params![job_id, merged.to_string(), max_attempts, fmt_utc(run_at), fmt_utc(Utc::now())],
-                ).context("rearming recording retry")?;
+                ).during("rearming recording retry")?;
             } else if merged != existing {
                 self.conn.execute(
                     "UPDATE jobs SET payload = ?2 WHERE id = ?1",
@@ -334,7 +337,7 @@ impl<'c> Jobs<'c> {
             self.conn.execute(
                 "INSERT INTO jobs (kind, payload, max_attempts, next_run_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
                 params![kind, payload.to_string(), max_attempts, fmt_utc(run_at), now],
-            ).context("arming recording job")?;
+            ).during("arming recording job")?;
             Some(self.conn.last_insert_rowid())
         };
         Ok(inserted)
@@ -352,7 +355,7 @@ impl<'c> Jobs<'c> {
         while let Some(row) = rows.next()? {
             let raw: String = row.get(0)?;
             let payload: serde_json::Value = serde_json::from_str(&raw)
-                .map_err(|_| anyhow::anyhow!("invalid_recording_job_payload"))?;
+                .map_err(|error| JobsError::MalformedRecordingPayload(error.classify()))?;
             if payload.get("id").and_then(serde_json::Value::as_str) == Some(recording_id) {
                 return Ok(Some(payload));
             }
@@ -371,14 +374,14 @@ impl<'c> Jobs<'c> {
                  VALUES (?1, '{}', 1, ?2, ?3, ?2, ?2)",
                 params![kind, now, period.as_secs() as i64],
             )
-            .context("enqueueing periodic job")?;
+            .during("enqueueing periodic job")?;
         self.conn
             .execute(
                 "UPDATE jobs SET next_run_at = ?2, period_secs = ?3, updated_at = ?2
                  WHERE kind = ?1 AND payload = '{}' AND state = 'pending'",
                 params![kind, now, period.as_secs() as i64],
             )
-            .context("re-arming periodic job")?;
+            .during("re-arming periodic job")?;
         Ok(())
     }
 
@@ -404,7 +407,7 @@ impl<'c> Jobs<'c> {
                 },
             )
             .optional()
-            .context("selecting due job")?;
+            .during("selecting due job")?;
         let Some((id, kind, payload, attempts, max_attempts, period_secs)) = row else {
             return Ok(None);
         };
@@ -413,12 +416,12 @@ impl<'c> Jobs<'c> {
                 "UPDATE jobs SET state = 'running', attempts = attempts + 1, updated_at = ?2 WHERE id = ?1",
                 params![id, fmt_utc(Utc::now())],
             )
-            .context("claiming job")?;
+            .during("claiming job")?;
         Ok(Some(ClaimedJob {
             id,
             kind,
             payload: serde_json::from_str(&payload)
-                .with_context(|| format!("parsing payload of job {id}"))?,
+                .map_err(|source| JobsError::JobPayload { id, source })?,
             attempts: attempts + 1,
             max_attempts,
             period_secs,
@@ -432,7 +435,7 @@ impl<'c> Jobs<'c> {
             None => {
                 self.conn
                     .execute("DELETE FROM jobs WHERE id = ?1", params![job.id])
-                    .context("deleting completed job")?;
+                    .during("deleting completed job")?;
             }
             Some(period) => {
                 let next = Utc::now() + chrono::Duration::seconds(period as i64);
@@ -443,7 +446,7 @@ impl<'c> Jobs<'c> {
                          WHERE id = ?1",
                         params![job.id, fmt_utc(next), fmt_utc(Utc::now())],
                     )
-                    .context("re-arming completed periodic job")?;
+                    .during("re-arming completed periodic job")?;
             }
         }
         Ok(())
@@ -469,7 +472,7 @@ impl<'c> Jobs<'c> {
                         job.payload.to_string()
                     ],
                 )
-                .context("rescheduling failed job")?;
+                .during("rescheduling failed job")?;
             Ok(())
         };
         match job.period_secs {
@@ -492,7 +495,7 @@ impl<'c> Jobs<'c> {
                                          payload = ?4 WHERE id = ?1",
                         params![job.id, error, fmt_utc(now), job.payload.to_string()],
                     )
-                    .context("parking exhausted job")?;
+                    .during("parking exhausted job")?;
                 Ok(FailOutcome::Exhausted)
             }
         }
@@ -510,7 +513,7 @@ impl<'c> Jobs<'c> {
         let outcome = self.fail(&merged, error, backoff)?;
         transaction
             .commit()
-            .context("persisting recording failure")?;
+            .during("persisting recording failure")?;
         Ok(outcome)
     }
 
@@ -538,7 +541,7 @@ impl<'c> Jobs<'c> {
                     job.payload.to_string()
                 ],
             )
-            .context("rescheduling unsettled job")?;
+            .during("rescheduling unsettled job")?;
         Ok(next)
     }
 
@@ -554,7 +557,7 @@ impl<'c> Jobs<'c> {
         let next = self.reschedule(&merged, error, backoff)?;
         transaction
             .commit()
-            .context("persisting recording reschedule")?;
+            .during("persisting recording reschedule")?;
         Ok(next)
     }
 
@@ -568,7 +571,7 @@ impl<'c> Jobs<'c> {
                  WHERE state = 'running'",
                 params![now],
             )
-            .context("recovering running jobs")
+            .during("recovering running jobs")
     }
 
     /// When the next pending job is due — the pipeline loop's wake-up bound.
@@ -580,7 +583,7 @@ impl<'c> Jobs<'c> {
                 [],
                 |r| r.get(0),
             )
-            .context("reading next due time")?;
+            .during("reading next due time")?;
         next.as_deref().map(parse_utc).transpose()
     }
 
@@ -593,7 +596,7 @@ impl<'c> Jobs<'c> {
                 "DELETE FROM jobs WHERE kind = ?1 AND payload = ?2 AND state = 'failed'",
                 params![kind, payload.to_string()],
             )
-            .context("deleting failed job row")
+            .during("deleting failed job row")
     }
 
     /// GC `failed` rows older than `cutoff`. Returns how many were deleted.
@@ -603,7 +606,7 @@ impl<'c> Jobs<'c> {
                 "DELETE FROM jobs WHERE state = 'failed' AND updated_at < ?1",
                 params![fmt_utc(cutoff)],
             )
-            .context("deleting failed job rows")
+            .during("deleting failed job rows")
     }
 
     /// Payload + attempts of every active (pending/running) job of `kind` — UI surface (e.g. "will
@@ -617,9 +620,9 @@ impl<'c> Jobs<'c> {
                 Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .context("reading active jobs")?;
+            .during("reading active jobs")?;
         rows.into_iter()
-            .map(|(p, a)| Ok((serde_json::from_str(&p).context("parsing payload")?, a)))
+            .map(|(p, a)| Ok((serde_json::from_str(&p).map_err(JobsError::Payload)?, a)))
             .collect()
     }
 }
@@ -632,7 +635,10 @@ fn fmt_utc(dt: DateTime<Utc>) -> String {
 
 fn parse_utc(s: &str) -> Result<DateTime<Utc>> {
     Ok(DateTime::parse_from_rfc3339(s)
-        .with_context(|| format!("parsing timestamp {s:?}"))?
+        .map_err(|source| JobsError::Timestamp {
+            text: s.to_owned(),
+            source,
+        })?
         .with_timezone(&Utc))
 }
 
@@ -671,7 +677,7 @@ mod tests {
     fn recording_quality_merge_survives_duplicate_stale_claim_and_reopen_without_reset() {
         let path =
             std::env::temp_dir().join(format!("corti-job-quality-{}.sqlite", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).ok();
         let conn = Connection::open(&path).unwrap();
         Jobs::ensure_schema(&conn).unwrap();
         let jobs = Jobs::new(&conn);
@@ -1069,7 +1075,7 @@ mod tests {
     #[test]
     fn recording_origin_survives_reopening_before_and_after_claim() {
         let dir = std::env::temp_dir().join(format!("corti-jobs-origin-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("jobs.db");
         let conn = Connection::open(&path).unwrap();

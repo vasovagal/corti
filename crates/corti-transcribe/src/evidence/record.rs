@@ -286,7 +286,6 @@ impl Ledger {
 
     /// Run exactly the existing protected cleanup once, record original input before any removal,
     /// then consume its bounded decisions. Evidence failure never substitutes or omits transcript.
-    #[allow(clippy::too_many_arguments)]
     pub fn cleanup(
         &mut self,
         info: RecordingIdentity,

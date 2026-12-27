@@ -13,10 +13,11 @@
 //!
 //! This module is pure (no AWS, no IO) so the join logic is unit-tested against canned JSON.
 
-use anyhow::{Context, Result};
 use corti_core::{DiarizedTranscript, Speaker};
 use corti_transcribe::segment::{SEGMENT_GAP, Word, merge_by_time, words_to_segments};
 use serde::Deserialize;
+
+use crate::error::{AwsError, Result};
 
 // ---- AWS Transcribe result JSON (only the fields we use) ----
 
@@ -64,11 +65,11 @@ struct Alternative {
 
 /// Parse a channel-identification transcript JSON into a single, time-ordered [`DiarizedTranscript`].
 pub fn parse_channel_transcript(json: &str) -> Result<DiarizedTranscript> {
-    let root: Root = serde_json::from_str(json).context("parsing AWS Transcribe result JSON")?;
+    let root: Root = serde_json::from_str(json).map_err(AwsError::ParseTranscript)?;
     let channels = root
         .results
         .channel_labels
-        .context("transcript JSON has no channel_labels (was channel identification enabled?)")?
+        .ok_or(AwsError::MissingChannelLabels)?
         .channels;
 
     let mut segments = Vec::new();
@@ -87,7 +88,7 @@ pub fn parse_channel_transcript(json: &str) -> Result<DiarizedTranscript> {
 /// Parse a plain (non-channel-identification) transcript JSON — a tap-only / mono recording — into a
 /// [`DiarizedTranscript`] with every utterance attributed to the far-end ("Them") track.
 pub fn parse_single_channel_transcript(json: &str) -> Result<DiarizedTranscript> {
-    let root: Root = serde_json::from_str(json).context("parsing AWS Transcribe result JSON")?;
+    let root: Root = serde_json::from_str(json).map_err(AwsError::ParseTranscript)?;
     let words = items_to_words(&root.results.items);
     let segments = words_to_segments(&words, Speaker::Other("Them".to_string()), SEGMENT_GAP);
     // Items are already time-ordered, but sort defensively to match the channel path.

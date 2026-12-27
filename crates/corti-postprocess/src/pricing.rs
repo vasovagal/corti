@@ -1,4 +1,5 @@
 use std::fmt;
+use std::num::TryFromIntError;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
@@ -48,7 +49,10 @@ impl TryFrom<RawUsage> for NormalizedUsage {
     fn try_from(raw: RawUsage) -> Result<Self, Self::Error> {
         fn nonnegative(value: Option<i64>) -> Result<Option<u64>, PricingError> {
             value
-                .map(|value| u64::try_from(value).map_err(|_| PricingError::NegativeUsage))
+                .map(|value| {
+                    u64::try_from(value)
+                        .map_err(|TryFromIntError { .. }| PricingError::NegativeUsage)
+                })
                 .transpose()
         }
         Ok(Self {
@@ -256,7 +260,7 @@ impl Tariff {
         };
         u64::try_from(rounded)
             .map(Some)
-            .map_err(|_| PricingError::ArithmeticOverflow)
+            .map_err(|TryFromIntError { .. }| PricingError::ArithmeticOverflow)
     }
 }
 

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use corti_core::{DiarizedTranscript, OwningApp, RecordingMeta, Speaker, TranscriptSegment};
 use corti_vagus::Vagus;
 
-fn main() -> anyhow::Result<()> {
+fn main() -> corti_vagus::Result<()> {
     let meta = RecordingMeta {
         started_at: chrono::Local::now(),
         ended_at: Some(chrono::Local::now()),

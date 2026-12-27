@@ -9,6 +9,7 @@ use corti_postprocess::{
 use serde::Deserialize;
 use url::Url;
 
+use crate::cause::coded;
 use crate::{
     anthropic_wire::{AnthropicStreamState, AnthropicWire, WireFailure},
     common::{
@@ -81,13 +82,13 @@ impl AnthropicMessagesAdapter {
                 }
             }
             let wire = HttpRequest::new(HttpMethod::Get, url)
-                .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+                .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
                 .with_public_header("accept", "application/json")
-                .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+                .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
                 .with_public_header("anthropic-version", ANTHROPIC_API_VERSION)
-                .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+                .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
                 .with_api_key_header("x-api-key", key, "")
-                .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+                .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
                 .with_timeout(request_timeout(deadline, now)?);
             let mut exchange = send_with_retry(
                 &mut *self.transport,
@@ -112,8 +113,8 @@ impl AnthropicMessagesAdapter {
                 deadline,
                 &*self.clock,
             )?;
-            let page: AnthropicModelPage =
-                serde_json::from_slice(&bytes).map_err(|_| ErrorCode::MalformedOutput)?;
+            let page: AnthropicModelPage = serde_json::from_slice(&bytes)
+                .map_err(|error| coded(&error, ErrorCode::MalformedOutput))?;
             raw_models.extend(page.data);
             if !page.has_more {
                 cursor = None;
@@ -153,7 +154,8 @@ impl AnthropicMessagesAdapter {
                 provider: descriptor.provider.clone(),
                 transport: descriptor.transport.clone(),
                 support_tier: SupportTier::Documented,
-                exact_model_id: ModelId::new(model.id).map_err(|_| ErrorCode::MalformedOutput)?,
+                exact_model_id: ModelId::new(model.id)
+                    .map_err(|error| coded(&error, ErrorCode::MalformedOutput))?,
                 account_scoped_available: true,
                 region: scope.region.clone(),
                 max_context_tokens,
@@ -227,15 +229,15 @@ impl AnthropicMessagesAdapter {
             HttpMethod::Post,
             parse_url(ANTHROPIC_MESSAGES_URL).map_err(ExecFailure::from_error)?,
         )
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_public_header("accept", "text/event-stream")
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_public_header("content-type", "application/json")
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_public_header("anthropic-version", ANTHROPIC_API_VERSION)
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_api_key_header("x-api-key", key, "")
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_json_body(body)
         .with_timeout(request_timeout(request.deadline, now).map_err(ExecFailure::from_error)?);
 
@@ -529,5 +531,5 @@ struct AnthropicCapability {
 }
 
 fn parse_url(value: &str) -> Result<Url, PostprocessError> {
-    Url::parse(value).map_err(|_| ErrorCode::Internal.into())
+    Url::parse(value).map_err(|error| coded(&error, ErrorCode::Internal).into())
 }

@@ -331,12 +331,12 @@ fn fixture_with_limits(native_timing: bool, configured_limits: BoundaryLimits) -
     };
     let mut live = LiveTranscriber::with_parts(
         Arc::new(Decoder {
-            attempts: attempts.clone(),
-            statuses: statuses.clone(),
+            attempts: Arc::clone(&attempts),
+            statuses: Arc::clone(&statuses),
         }),
         Box::new(Counted {
             inner,
-            calls: calls.clone(),
+            calls: Arc::clone(&calls),
         }),
     );
     live.enable_boundaries(configured_limits).unwrap();
@@ -392,8 +392,8 @@ impl RegionDecoder for AmplitudeDecoder {
 fn amplitude_fixture() -> Fixture {
     let mut f = fixture(true);
     f.live.rec = Arc::new(AmplitudeDecoder(Decoder {
-        attempts: f.attempts.clone(),
-        statuses: f.statuses.clone(),
+        attempts: Arc::clone(&f.attempts),
+        statuses: Arc::clone(&f.statuses),
     }));
     f
 }
@@ -636,7 +636,7 @@ fn forced_reset_decodes_speech_from_the_cut_despite_vad_warmup() {
     segmenter.model.warmup = 8_000;
     f.live.vad = Box::new(Counted {
         inner: Box::new(segmenter),
-        calls: f.calls.clone(),
+        calls: Arc::clone(&f.calls),
     });
     let silence = 16_000;
     let cut = silence + 33_190;
@@ -1352,7 +1352,7 @@ fn natural_maintenance_replays_only_the_retained_future_guard_at_unchanged_histo
                 .iter()
                 .map(|call| match call {
                     Call::Accept(count) => *count as u64,
-                    _ => 0,
+                    Call::Flush | Call::Reset => 0,
                 })
                 .sum::<u64>(),
             accepted - replay_start
@@ -1513,7 +1513,10 @@ fn ordinary_policy_boundaries_have_epoch_headroom_through_repeated_natural_and_f
                                 );
                                 break;
                             }
-                            other => panic!("ordinary maintenance failed: {other:?}"),
+                            other @ (BoundaryProgress::TerminalUnsettled(_)
+                            | BoundaryProgress::Ended) => {
+                                panic!("ordinary maintenance failed: {other:?}")
+                            }
                         }
                     }
                     completed += 1;
@@ -1662,7 +1665,9 @@ fn explicit_forced_fences_at_the_maintenance_threshold_have_replay_headroom() {
                     completed += 1;
                     continue;
                 }
-                other => panic!("maintenance failed instead of settling: {other:?}"),
+                other @ (BoundaryProgress::TerminalUnsettled(_) | BoundaryProgress::Ended) => {
+                    panic!("maintenance failed instead of settling: {other:?}")
+                }
             }
         }
         f.live.push(&[1.0; 377], 16_000);

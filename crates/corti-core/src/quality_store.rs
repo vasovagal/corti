@@ -11,8 +11,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
-use crate::QualityRecord;
+use crate::{QualityError, QualityRecord};
 
 pub const QUALITY_STORE_VERSION: u32 = 1;
 pub const MAX_QUALITY_SIDECAR_BYTES: usize = 256 * 1024;
@@ -116,58 +117,55 @@ impl QualityReadout {
 }
 
 /// Content-free categories. Underlying I/O/JSON messages and recording paths are not retained.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum QualityStoreError {
+    #[error("invalid quality storage path")]
     InvalidPath,
+    #[error("invalid quality recording identity")]
     InvalidIdentity,
+    #[error("quality storage already exists")]
     AlreadyExists,
-    InvalidQuality,
+    #[error("invalid quality snapshot: {0}")]
+    InvalidQuality(QualityError),
+    #[error("quality history regression")]
     HistoryRegression,
+    #[error("quality history regression: {0}")]
+    HistoryConflict(QualityError),
+    #[error("invalid quality storage transition")]
     InvalidTransition,
+    #[error("quality frame count mismatch")]
     FrameCountMismatch,
+    #[error("quality recording binding mismatch")]
     BindingMismatch,
+    #[error("unsupported quality storage version")]
     UnsupportedVersion,
+    #[error("quality storage size limit exceeded")]
     TooLarge,
-    Corrupt,
-    Read,
-    Write,
-    FileSync,
-    Rename,
-    DirectorySync,
-    Remove,
+    #[error("corrupt quality storage: {0:?}")]
+    Corrupt(serde_json::error::Category),
+    #[error("quality storage encoding failed: {0:?}")]
+    Encoding(serde_json::error::Category),
+    #[error("quality storage is not a regular file")]
+    NotAFile,
+    #[error("quality storage read failed: {0}")]
+    Read(io::ErrorKind),
+    #[error("quality storage write failed: {0}")]
+    Write(io::ErrorKind),
+    #[error("quality storage file sync failed: {0}")]
+    FileSync(io::ErrorKind),
+    #[error("quality storage rename failed: {0}")]
+    Rename(io::ErrorKind),
+    #[error("quality storage directory sync failed: {0}")]
+    DirectorySync(io::ErrorKind),
+    #[error("quality storage removal failed: {0}")]
+    Remove(io::ErrorKind),
+    #[error("quality storage publication interrupted")]
     InterruptedPublication,
-    Rollback,
-    AudioUnavailable,
+    #[error("quality storage rollback incomplete: {0}")]
+    Rollback(io::ErrorKind),
+    #[error("quality storage audio unavailable: {0}")]
+    AudioUnavailable(io::ErrorKind),
 }
-
-impl fmt::Display for QualityStoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::InvalidPath => "invalid quality storage path",
-            Self::InvalidIdentity => "invalid quality recording identity",
-            Self::AlreadyExists => "quality storage already exists",
-            Self::InvalidQuality => "invalid quality snapshot",
-            Self::HistoryRegression => "quality history regression",
-            Self::InvalidTransition => "invalid quality storage transition",
-            Self::FrameCountMismatch => "quality frame count mismatch",
-            Self::BindingMismatch => "quality recording binding mismatch",
-            Self::UnsupportedVersion => "unsupported quality storage version",
-            Self::TooLarge => "quality storage size limit exceeded",
-            Self::Corrupt => "corrupt quality storage",
-            Self::Read => "quality storage read failed",
-            Self::Write => "quality storage write failed",
-            Self::FileSync => "quality storage file sync failed",
-            Self::Rename => "quality storage rename failed",
-            Self::DirectorySync => "quality storage directory sync failed",
-            Self::Remove => "quality storage removal failed",
-            Self::InterruptedPublication => "quality storage publication interrupted",
-            Self::Rollback => "quality storage rollback incomplete",
-            Self::AudioUnavailable => "quality storage audio unavailable",
-        })
-    }
-}
-
-impl std::error::Error for QualityStoreError {}
 
 struct StorePaths {
     audio: PathBuf,
@@ -235,23 +233,19 @@ pub fn quality_temporary_paths(audio: &Path) -> Result<[PathBuf; 3], QualityStor
 /// The caller must first stop its writer. Do not call this for evidence opt-out.
 pub fn remove_quality_files(audio: &Path) -> Result<(), QualityStoreError> {
     let paths = StorePaths::new(audio)?;
-    let mut failed = false;
+    let mut failed = None;
     for path in [
         &paths.sidecar,
         &paths.pending,
         &paths.previous,
         &paths.restore,
     ] {
-        if remove_if_present(path).is_err() {
-            failed = true;
+        if let Err(error) = remove_if_present(path) {
+            failed.get_or_insert(error);
         }
     }
     sync_parent(&paths.parent)?;
-    if failed {
-        Err(QualityStoreError::Remove)
-    } else {
-        Ok(())
-    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// A live store cannot be reopened or promoted from a recovery snapshot. Recovery reads preserve
@@ -283,7 +277,7 @@ impl QualityStore {
         validate_identity(recording_id)?;
         initial
             .validate()
-            .map_err(|_| QualityStoreError::InvalidQuality)?;
+            .map_err(QualityStoreError::InvalidQuality)?;
         let paths = StorePaths::new(audio)?;
         if present(&paths.audio)? || present(&paths.sidecar)? || paths.has_temporary()? {
             return Err(QualityStoreError::AlreadyExists);
@@ -353,9 +347,9 @@ impl QualityStore {
         }
         let synced = (|| {
             File::open(&self.paths.audio)
-                .map_err(|_| QualityStoreError::AudioUnavailable)?
+                .map_err(|error| QualityStoreError::AudioUnavailable(error.kind()))?
                 .sync_all()
-                .map_err(|_| QualityStoreError::FileSync)?;
+                .map_err(|error| QualityStoreError::FileSync(error.kind()))?;
             sync_parent(&self.paths.parent)
         })();
         if let Err(error) = synced {
@@ -386,7 +380,7 @@ impl QualityStore {
     ) -> Result<(), QualityStoreError> {
         quality
             .validate()
-            .map_err(|_| QualityStoreError::InvalidQuality)?;
+            .map_err(QualityStoreError::InvalidQuality)?;
         let previous_frames = self
             .durable
             .expected_retained_frames
@@ -419,7 +413,7 @@ fn preserves_history(
     let mut merged = next.clone();
     merged
         .merge_snapshot(previous)
-        .map_err(|_| QualityStoreError::HistoryRegression)?;
+        .map_err(QualityStoreError::HistoryConflict)?;
     if &merged != next {
         Err(QualityStoreError::HistoryRegression)
     } else {
@@ -440,7 +434,7 @@ fn preserves_settled_history(
             .resolve_processing_after_batch(
                 crate::BatchRecoveryOutcome::SameBackendWholeFileSuccess,
             )
-            .map_err(|_| QualityStoreError::InvalidQuality)?;
+            .map_err(QualityStoreError::InvalidQuality)?;
     }
     preserves_history(&next, &previous)
 }
@@ -496,7 +490,7 @@ fn persist_settled_with_faults(
             };
             return publish(&paths, &snapshot, false, faults);
         }
-        Err(_) => return Err(QualityStoreError::Write),
+        Err(error) => return Err(QualityStoreError::Write(error.kind())),
     }
     let prepared = (|| {
         sync_parent(&paths.parent)?;
@@ -598,24 +592,24 @@ fn read_snapshot(
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(QualityStoreError::Read),
+        Err(error) => return Err(QualityStoreError::Read(error.kind())),
     };
     if !file
         .metadata()
-        .map_err(|_| QualityStoreError::Read)?
+        .map_err(|error| QualityStoreError::Read(error.kind()))?
         .is_file()
     {
-        return Err(QualityStoreError::Read);
+        return Err(QualityStoreError::NotAFile);
     }
     let mut bytes = Vec::new();
     file.take(MAX_QUALITY_SIDECAR_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| QualityStoreError::Read)?;
+        .map_err(|error| QualityStoreError::Read(error.kind()))?;
     if bytes.len() > MAX_QUALITY_SIDECAR_BYTES {
         return Err(QualityStoreError::TooLarge);
     }
-    let snapshot: QualitySnapshot =
-        serde_json::from_slice(&bytes).map_err(|_| QualityStoreError::Corrupt)?;
+    let snapshot: QualitySnapshot = serde_json::from_slice(&bytes)
+        .map_err(|error| QualityStoreError::Corrupt(error.classify()))?;
     if snapshot.storage_version != QUALITY_STORE_VERSION {
         return Err(QualityStoreError::UnsupportedVersion);
     }
@@ -630,7 +624,7 @@ fn validate_snapshot(snapshot: &QualitySnapshot) -> Result<(), QualityStoreError
     snapshot
         .quality
         .validate()
-        .map_err(|_| QualityStoreError::InvalidQuality)?;
+        .map_err(QualityStoreError::InvalidQuality)?;
     match snapshot.state {
         QualityStorageState::LegacyUnknown => {
             if snapshot.expected_retained_frames.is_some()
@@ -677,7 +671,7 @@ fn encode(snapshot: &QualitySnapshot) -> Result<Vec<u8>, QualityStoreError> {
         if error.is_io() {
             QualityStoreError::TooLarge
         } else {
-            QualityStoreError::InvalidQuality
+            QualityStoreError::Encoding(error.classify())
         }
     })?;
     Ok(bytes.0)
@@ -687,7 +681,7 @@ fn present(path: &Path) -> Result<bool, QualityStoreError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(QualityStoreError::Read),
+        Err(error) => Err(QualityStoreError::Read(error.kind())),
     }
 }
 
@@ -699,21 +693,28 @@ fn private_new(path: &Path) -> Result<File, QualityStoreError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path).map_err(|_| QualityStoreError::Write)
+    options
+        .open(path)
+        .map_err(|error| QualityStoreError::Write(error.kind()))
+}
+
+fn sync_directory(parent: &Path) -> io::Result<()> {
+    File::open(parent)?.sync_all()
 }
 
 fn sync_parent(parent: &Path) -> Result<(), QualityStoreError> {
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| QualityStoreError::DirectorySync)
+    sync_directory(parent).map_err(|error| QualityStoreError::DirectorySync(error.kind()))
+}
+
+fn unlink_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        Ok(()) | Err(_) => Ok(()),
+    }
 }
 
 fn remove_if_present(path: &Path) -> Result<(), QualityStoreError> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(QualityStoreError::Remove),
-    }
+    unlink_if_present(path).map_err(|error| QualityStoreError::Remove(error.kind()))
 }
 
 fn publish(
@@ -729,8 +730,13 @@ fn publish(
     // A durable prior inode remains independently reachable until publication/rollback is synced.
     // Deterministic, exclusive temporary names make interrupted work discoverable for this recording.
     if has_prior {
-        fs::hard_link(&paths.sidecar, &paths.previous).map_err(|_| QualityStoreError::Write)?;
+        fs::hard_link(&paths.sidecar, &paths.previous)
+            .map_err(|error| QualityStoreError::Write(error.kind()))?;
         if let Err(error) = sync_parent(&paths.parent) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the first failure is reported; has_temporary finds a leftover"
+            )]
             let _ = remove_if_present(&paths.previous);
             return Err(error);
         }
@@ -745,7 +751,7 @@ fn publish(
             // adjunct forward under ownership; only this writer may advance capture storage state.
             settled
                 .merge_snapshot(&snapshot.quality)
-                .map_err(|_| QualityStoreError::HistoryRegression)?;
+                .map_err(QualityStoreError::HistoryConflict)?;
             snapshot.settled_quality = Some(settled);
             return encode(&snapshot);
         }
@@ -775,14 +781,25 @@ fn publish_owned(
     let result = (|| {
         let mut file = private_new(&paths.pending)?;
         pending_owned = true;
-        faults.check(FaultPoint::Write, QualityStoreError::Write)?;
+        faults.check(
+            FaultPoint::Write,
+            QualityStoreError::Write(io::ErrorKind::Other),
+        )?;
         file.write_all(bytes)
-            .map_err(|_| QualityStoreError::Write)?;
-        faults.check(FaultPoint::FileSync, QualityStoreError::FileSync)?;
-        file.sync_all().map_err(|_| QualityStoreError::FileSync)?;
-        faults.check(FaultPoint::Rename, QualityStoreError::Rename)?;
+            .map_err(|error| QualityStoreError::Write(error.kind()))?;
+        faults.check(
+            FaultPoint::FileSync,
+            QualityStoreError::FileSync(io::ErrorKind::Other),
+        )?;
+        file.sync_all()
+            .map_err(|error| QualityStoreError::FileSync(error.kind()))?;
+        faults.check(
+            FaultPoint::Rename,
+            QualityStoreError::Rename(io::ErrorKind::Other),
+        )?;
         if has_prior {
-            fs::rename(&paths.pending, &paths.sidecar).map_err(|_| QualityStoreError::Rename)?;
+            fs::rename(&paths.pending, &paths.sidecar)
+                .map_err(|error| QualityStoreError::Rename(error.kind()))?;
             pending_owned = false;
         } else {
             // Exclusive initial publication: a capture/history publisher that won after our
@@ -791,23 +808,34 @@ fn publish_owned(
                 if error.kind() == io::ErrorKind::AlreadyExists {
                     QualityStoreError::AlreadyExists
                 } else {
-                    QualityStoreError::Rename
+                    QualityStoreError::Rename(error.kind())
                 }
             })?;
         }
         renamed = true;
-        faults.check(FaultPoint::DirectorySync, QualityStoreError::DirectorySync)?;
+        faults.check(
+            FaultPoint::DirectorySync,
+            QualityStoreError::DirectorySync(io::ErrorKind::Other),
+        )?;
         sync_parent(&paths.parent)
     })();
     if let Err(error) = result {
-        if renamed && rollback(paths, has_prior, faults).is_err() {
+        if renamed && let Err(rollback) = rollback(paths, has_prior, faults) {
             // Never remove the only recoverable prior snapshot or its completion barrier here.
-            return Err(QualityStoreError::Rollback);
+            return Err(QualityStoreError::Rollback(rollback.kind()));
         }
         if pending_owned {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the first failure is reported; has_temporary finds a leftover"
+            )]
             let _ = remove_if_present(&paths.pending);
         }
         if has_prior {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the first failure is reported; has_temporary finds a leftover"
+            )]
             let _ = remove_if_present(&paths.previous);
         }
         return Err(error);
@@ -824,25 +852,21 @@ fn publish_owned(
     Ok(())
 }
 
-fn rollback(
-    paths: &StorePaths,
-    has_prior: bool,
-    faults: &mut Faults,
-) -> Result<(), QualityStoreError> {
+fn rollback(paths: &StorePaths, has_prior: bool, faults: &mut Faults) -> io::Result<()> {
     if has_prior {
         // Keep `previous` until restoration's directory sync succeeds. Consuming it with a rename
         // would lose the recovery barrier if that sync failed.
-        fs::hard_link(&paths.previous, &paths.restore).map_err(|_| QualityStoreError::Rollback)?;
-        faults.check(FaultPoint::RollbackRename, QualityStoreError::Rollback)?;
-        fs::rename(&paths.restore, &paths.sidecar).map_err(|_| QualityStoreError::Rollback)?;
+        fs::hard_link(&paths.previous, &paths.restore)?;
+        faults.check(FaultPoint::RollbackRename, io::Error::other("injected"))?;
+        fs::rename(&paths.restore, &paths.sidecar)?;
     } else {
-        remove_if_present(&paths.sidecar)?;
+        unlink_if_present(&paths.sidecar)?;
     }
     faults.check(
         FaultPoint::RollbackDirectorySync,
-        QualityStoreError::Rollback,
+        io::Error::other("injected"),
     )?;
-    sync_parent(&paths.parent)
+    sync_directory(&paths.parent)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -862,11 +886,7 @@ struct Faults {
 }
 
 impl Faults {
-    fn check(
-        &mut self,
-        point: FaultPoint,
-        error: QualityStoreError,
-    ) -> Result<(), QualityStoreError> {
+    fn check<E>(&mut self, point: FaultPoint, error: E) -> Result<(), E> {
         #[cfg(test)]
         if self.failures.first() == Some(&point) {
             self.failures.remove(0);
@@ -884,6 +904,7 @@ mod tests {
         CaptureEpoch, CaptureEpochReason, QualityCause, QualityClass, QualityResolution,
         QualitySpan, QualityStage, QualityTrack, SourceCompleteness,
     };
+    use serde_json::error::Category;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEST: AtomicU64 = AtomicU64::new(0);
@@ -1383,7 +1404,7 @@ mod tests {
                 .into_iter()
                 .map(|start_frame| {
                     let audio = audio.clone();
-                    let barrier = barrier.clone();
+                    let barrier = std::sync::Arc::clone(&barrier);
                     let baseline = history.clone();
                     let mut quality = history.clone();
                     quality
@@ -1502,7 +1523,7 @@ mod tests {
         };
         assert_eq!(
             persist_settled_with_faults(&audio, "synthetic", Some(&history), &next, &mut faults),
-            Err(QualityStoreError::Rollback)
+            Err(QualityStoreError::Rollback(io::ErrorKind::Other))
         );
         let visible = load_quality(&audio, "synthetic", Some(16)).unwrap();
         assert_eq!(visible.status, QualityReadStatus::InterruptedPublication);
@@ -1610,7 +1631,7 @@ mod tests {
             .into_iter()
             .map(|start_frame| {
                 let audio = audio.clone();
-                let barrier = barrier.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
                 let mut quality = capture.clone();
                 quality
                     .insert_span(QualitySpan {
@@ -1926,7 +1947,7 @@ mod tests {
         );
         assert_eq!(
             store.complete_after_audio_sync(8),
-            Err(QualityStoreError::AudioUnavailable)
+            Err(QualityStoreError::AudioUnavailable(io::ErrorKind::NotFound))
         );
         assert_eq!(store.snapshot().state(), QualityStorageState::Finalizing);
 
@@ -1990,11 +2011,15 @@ mod tests {
         let audio = fixture.audio();
         let store = QualityStore::begin(&audio, "synthetic-id", &initial()).unwrap();
         let sidecar = quality_sidecar_path(&audio).unwrap();
-        for bytes in [b"{synthetic-private-sentinel".as_slice(), b"{}", b"null"] {
+        for (bytes, category) in [
+            (b"{synthetic-private-sentinel".as_slice(), Category::Syntax),
+            (b"{}", Category::Data),
+            (b"null", Category::Data),
+        ] {
             fs::write(&sidecar, bytes).unwrap();
             assert_eq!(
                 load_quality(&audio, "synthetic-id", Some(0)),
-                Err(QualityStoreError::Corrupt)
+                Err(QualityStoreError::Corrupt(category))
             );
         }
         let mut future = store.snapshot().clone();
@@ -2009,17 +2034,29 @@ mod tests {
         fs::write(&sidecar, serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(
             load_quality(&audio, "synthetic-id", Some(0)),
-            Err(QualityStoreError::Corrupt)
+            Err(QualityStoreError::Corrupt(Category::Data))
         );
     }
 
     #[test]
     fn write_sync_rename_and_directory_sync_faults_preserve_prior_atomic_bytes() {
         for (point, expected) in [
-            (FaultPoint::Write, QualityStoreError::Write),
-            (FaultPoint::FileSync, QualityStoreError::FileSync),
-            (FaultPoint::Rename, QualityStoreError::Rename),
-            (FaultPoint::DirectorySync, QualityStoreError::DirectorySync),
+            (
+                FaultPoint::Write,
+                QualityStoreError::Write(io::ErrorKind::Other),
+            ),
+            (
+                FaultPoint::FileSync,
+                QualityStoreError::FileSync(io::ErrorKind::Other),
+            ),
+            (
+                FaultPoint::Rename,
+                QualityStoreError::Rename(io::ErrorKind::Other),
+            ),
+            (
+                FaultPoint::DirectorySync,
+                QualityStoreError::DirectorySync(io::ErrorKind::Other),
+            ),
         ] {
             let fixture = Fixture::new();
             let audio = fixture.audio();
@@ -2088,7 +2125,7 @@ mod tests {
             store.faults.failures = vec![FaultPoint::DirectorySync, point];
             assert_eq!(
                 store.complete_after_audio_sync(12),
-                Err(QualityStoreError::Rollback)
+                Err(QualityStoreError::Rollback(io::ErrorKind::Other))
             );
             assert_eq!(fs::read(&store.paths.previous).unwrap(), prior);
             let primary = read_snapshot(&store.paths.sidecar, &store.paths, "synthetic-id")
@@ -2114,7 +2151,7 @@ mod tests {
             store.faults.failures = vec![FaultPoint::DirectorySync, FaultPoint::RollbackRename];
             assert_eq!(
                 store.persist_before_audio(&jumped_record(), 12),
-                Err(QualityStoreError::Rollback)
+                Err(QualityStoreError::Rollback(io::ErrorKind::Other))
             );
             if corrupt {
                 fs::write(&store.paths.sidecar, b"incomplete-synthetic-json").unwrap();
@@ -2224,7 +2261,7 @@ mod tests {
         store.faults.failures = vec![FaultPoint::DirectorySync, FaultPoint::RollbackRename];
         assert_eq!(
             store.persist_before_audio(&with_loss(), 8),
-            Err(QualityStoreError::Rollback)
+            Err(QualityStoreError::Rollback(io::ErrorKind::Other))
         );
         for path in [
             &store.paths.sidecar,
@@ -2270,7 +2307,7 @@ mod tests {
         let diagnostics = format!(
             "{read:?} {:?} {}",
             store.snapshot(),
-            QualityStoreError::Corrupt
+            QualityStoreError::Corrupt(serde_json::error::Category::Data)
         );
         assert!(!diagnostics.contains("SYNTHETIC-PRIVATE-SENTINEL"));
         assert!(!diagnostics.contains("synthetic.wav"));

@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use sha2::{Digest as _, Sha256};
 use unicode_normalization::UnicodeNormalization;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     BillingBasis, CachePolicy, ConnectionScopeId, Lane, ModelId, PromptTask, ProviderId,
@@ -28,8 +28,10 @@ impl DigestKey {
     }
 
     pub(crate) fn hmac(&self, domain: &[u8]) -> HmacSha256 {
-        let mut mac =
-            HmacSha256::new_from_slice(&self.0).expect("SHA-256 HMAC accepts any key size");
+        // HMAC zero-pads a short key to its block, so the padded block is the same key.
+        let mut block = Zeroizing::new([0_u8; 64]);
+        block[..self.0.len()].copy_from_slice(&self.0);
+        let mut mac = HmacSha256::new((&*block).into());
         mac.update(domain);
         mac
     }
@@ -311,10 +313,7 @@ impl CanonicalCborHmac {
     }
 
     fn length(&mut self, major: u8, len: usize) {
-        self.major_value(
-            major,
-            u64::try_from(len).expect("key material length fits canonical CBOR"),
-        );
+        self.major_value(major, len as u64);
     }
 
     fn map(&mut self, len: usize) {

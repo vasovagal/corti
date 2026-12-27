@@ -1,0 +1,4 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+await-holding-invalid-types = ["tracing::span::Entered", "tracing::span::EnteredSpan"]

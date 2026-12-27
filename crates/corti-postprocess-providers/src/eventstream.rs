@@ -5,6 +5,7 @@
 //! headers, payload, message CRC — is present. A truncated or CRC-corrupt frame is
 //! [`ErrorCode::MalformedOutput`]; it is never a panic and never a silent skip.
 
+use crate::cause::coded;
 use std::fmt;
 
 use corti_postprocess::{ErrorCode, PostprocessError};
@@ -97,26 +98,23 @@ impl EventStreamDecoder {
             if self.buffer.len() < PRELUDE_BYTES {
                 break;
             }
-            let total_length = u32::from_be_bytes(self.buffer[0..4].try_into().unwrap()) as usize;
-            let headers_length = u32::from_be_bytes(self.buffer[4..8].try_into().unwrap()) as usize;
+            let total_length = big_endian_u32(&self.buffer, 0).ok_or_else(malformed)? as usize;
+            let headers_length = big_endian_u32(&self.buffer, 4).ok_or_else(malformed)? as usize;
             if !(MESSAGE_OVERHEAD_BYTES..=MAX_MESSAGE_BYTES).contains(&total_length)
                 || headers_length > MAX_HEADER_BYTES
                 || headers_length > total_length - MESSAGE_OVERHEAD_BYTES
             {
                 return Err(ErrorCode::MalformedOutput.into());
             }
-            let prelude_crc = u32::from_be_bytes(self.buffer[8..12].try_into().unwrap());
+            let prelude_crc = big_endian_u32(&self.buffer, 8).ok_or_else(malformed)?;
             if crc32(&self.buffer[0..8]) != prelude_crc {
                 return Err(ErrorCode::MalformedOutput.into());
             }
             if self.buffer.len() < total_length {
                 break;
             }
-            let message_crc = u32::from_be_bytes(
-                self.buffer[total_length - 4..total_length]
-                    .try_into()
-                    .unwrap(),
-            );
+            let message_crc =
+                big_endian_u32(&self.buffer, total_length - 4).ok_or_else(malformed)?;
             if crc32(&self.buffer[0..total_length - 4]) != message_crc {
                 return Err(ErrorCode::MalformedOutput.into());
             }
@@ -149,14 +147,25 @@ impl fmt::Debug for EventStreamDecoder {
     }
 }
 
+fn malformed() -> PostprocessError {
+    ErrorCode::MalformedOutput.into()
+}
+
+fn big_endian_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    bytes
+        .get(at..)?
+        .first_chunk()
+        .copied()
+        .map(u32::from_be_bytes)
+}
+
 fn decode_headers(mut bytes: &[u8]) -> Result<Vec<(String, String)>, PostprocessError> {
-    let malformed = || PostprocessError::from(ErrorCode::MalformedOutput);
     let mut headers = Vec::new();
     while !bytes.is_empty() {
         let name_len = *bytes.first().ok_or_else(malformed)? as usize;
         bytes = bytes.get(1..).ok_or_else(malformed)?;
         let name = std::str::from_utf8(bytes.get(..name_len).ok_or_else(malformed)?)
-            .map_err(|_| malformed())?
+            .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::MalformedOutput)))?
             .to_owned();
         bytes = bytes.get(name_len..).ok_or_else(malformed)?;
         let value_type = *bytes.first().ok_or_else(malformed)?;
@@ -177,20 +186,19 @@ fn decode_headers(mut bytes: &[u8]) -> Result<Vec<(String, String)>, Postprocess
             bytes = bytes.get(width..).ok_or_else(malformed)?;
             continue;
         }
-        let length = u16::from_be_bytes(
-            bytes
-                .get(..2)
-                .ok_or_else(malformed)?
-                .try_into()
-                .map_err(|_| malformed())?,
-        ) as usize;
+        let length =
+            u16::from_be_bytes(bytes.get(..2).ok_or_else(malformed)?.try_into().map_err(
+                |error| PostprocessError::from(coded(&error, ErrorCode::MalformedOutput)),
+            )?) as usize;
         bytes = bytes.get(2..).ok_or_else(malformed)?;
         let value = bytes.get(..length).ok_or_else(malformed)?;
         if value_type == 7 {
             headers.push((
                 name,
                 std::str::from_utf8(value)
-                    .map_err(|_| malformed())?
+                    .map_err(|error| {
+                        PostprocessError::from(coded(&error, ErrorCode::MalformedOutput))
+                    })?
                     .to_owned(),
             ));
         }

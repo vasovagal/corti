@@ -294,8 +294,8 @@ pub enum ControlError {
     ProviderUnavailable,
     #[error("the selected provider transport is blocked by policy")]
     ProviderBlocked,
-    #[error("persisting hosted controls failed")]
-    Persistence,
+    #[error("persisting hosted controls failed: {0}")]
+    Persistence(ErrorCode),
 }
 
 pub trait ControlPersistence: Send {
@@ -527,7 +527,10 @@ impl fmt::Debug for RequestSubmission {
 }
 
 impl RequestSubmission {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate fact of the request, and no caller holds them grouped"
+    )]
     pub fn new(
         recording_id: impl Into<String>,
         request: HostedRequest,
@@ -580,6 +583,8 @@ pub enum SubmitError {
     AdHocQueueFull,
     #[error("question text is empty or too large")]
     InvalidQuestion,
+    #[error("invalid question subscriptions")]
+    InvalidSubscriptions(#[source] crate::subscriptions::SubscriptionError),
     #[error("no such question subscription, or it is not runnable right now")]
     UnknownSubscription,
     #[error("invalid recording id")]
@@ -1378,8 +1383,8 @@ pub enum CoordinatorError {
     EventFenceMismatch,
     #[error("Vertex resolver completion is stale")]
     StaleVertexAttempt,
-    #[error("encrypted post-processing store failed")]
-    Store,
+    #[error("encrypted post-processing store failed: {0}")]
+    Store(ErrorCode),
     #[error("final application fence is stale")]
     StaleApplication,
 }
@@ -1461,7 +1466,10 @@ impl PostprocessCoordinator {
     /// Restore the already-validated, secret-free hosted document at process startup. This avoids replaying
     /// Settings patches (and rewriting the file) merely to seed runtime state. Callers must always supply
     /// the current process epoch; stale persisted epochs are never accepted.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate fact of the request, and no caller holds them grouped"
+    )]
     pub fn new_with_snapshot(
         snapshot: ControlSnapshotDto,
         subscriptions: Vec<SubscriptionSpec>,
@@ -1475,7 +1483,7 @@ impl PostprocessCoordinator {
         let providers: Arc<dyn ProviderAccess> = Arc::from(providers);
         let session_generation = snapshot.session_generation;
         let control = PostprocessControl { snapshot };
-        let vertex = VertexCredentialResolver::new(Box::new(VertexClock(clock.clone())));
+        let vertex = VertexCredentialResolver::new(Box::new(VertexClock(Arc::clone(&clock))));
         let provider_states = provider_support_catalog()
             .into_iter()
             .map(|descriptor| {
@@ -1546,7 +1554,7 @@ impl PostprocessCoordinator {
     }
 
     pub fn provider_access(&self) -> Arc<dyn ProviderAccess> {
-        self.providers.clone()
+        Arc::clone(&self.providers)
     }
 
     pub fn watermark(&self) -> TranscriptWatermark {
@@ -1590,7 +1598,14 @@ impl PostprocessCoordinator {
                 .refresh_catalog(provider, transport, scope)
                 .map(|catalog| catalog.models)
                 .map_err(|error| error.code),
-            _ => Ok(Vec::new()),
+            CredentialState::Absent
+            | CredentialState::Resolving
+            | CredentialState::AwaitingUser
+            | CredentialState::DeviceAuthorization { .. }
+            | CredentialState::Refreshing
+            | CredentialState::Rejected
+            | CredentialState::Unsupported { .. }
+            | CredentialState::Error { .. } => Ok(Vec::new()),
         };
         let state = ProviderStateDto {
             descriptor: descriptor.clone(),
@@ -1739,7 +1754,7 @@ impl PostprocessCoordinator {
             if !externally_persisted {
                 self.persistence
                     .persist(&proposed)
-                    .map_err(|_| ControlError::Persistence)?;
+                    .map_err(ControlError::Persistence)?;
             }
             self.control.commit(proposed.clone());
             self.cancel_scope(scope);
@@ -1785,13 +1800,19 @@ impl PostprocessCoordinator {
             .cloned()
             .collect::<Vec<_>>();
         for call_id in pending_live {
-            let _ = self.acknowledge_live_application(&call_id, Err(ErrorCode::Superseded));
+            noted(
+                self.acknowledge_live_application(&call_id, Err(ErrorCode::Superseded)),
+                "acknowledge_live_application",
+            );
         }
         let snapshot = self.control.begin_session()?;
         self.queue.clear();
         self.ad_hoc.clear();
         for awaiting in self.awaiting_final_apply.values() {
-            let _ = self.store.abandon_final(&awaiting.boundary);
+            noted(
+                self.store.abandon_final(&awaiting.boundary),
+                "abandon_final",
+            );
         }
         self.awaiting_final_apply.clear();
         self.vertex.clear_pending();
@@ -1822,7 +1843,7 @@ impl PostprocessCoordinator {
             .ok_or(SubmitError::GenerationOverflow)?;
         let words = rows.iter().try_fold(0u64, |sum, row| {
             let count = u64::try_from(row.text.unicode_words().count())
-                .map_err(|_| SubmitError::GenerationOverflow)?;
+                .map_err(|std::num::TryFromIntError { .. }| SubmitError::GenerationOverflow)?;
             sum.checked_add(count)
                 .ok_or(SubmitError::GenerationOverflow)
         })?;
@@ -1844,7 +1865,7 @@ impl PostprocessCoordinator {
         self.watermark.finalized_rows = self
             .watermark
             .finalized_rows
-            .checked_add(u64::try_from(rows.len()).map_err(|_| SubmitError::GenerationOverflow)?)
+            .checked_add(rows.len() as u64)
             .ok_or(SubmitError::GenerationOverflow)?;
         self.last_progress_at_micros = self.clock.monotonic_micros();
         self.progress.observe(rows, self.last_progress_at_micros);
@@ -1864,7 +1885,7 @@ impl PostprocessCoordinator {
     /// already on screen is answered; unchanged ones keep their state. Bumps the question revision so
     /// every earlier subscription call is fenced out.
     pub fn set_subscriptions(&mut self, specs: Vec<SubscriptionSpec>) -> Result<(), SubmitError> {
-        validate_set(&specs).map_err(|_| SubmitError::InvalidQuestion)?;
+        validate_set(&specs).map_err(SubmitError::InvalidSubscriptions)?;
         let mut next: BTreeMap<SubscriptionId, SubscriptionState> = BTreeMap::new();
         for spec in specs {
             let state = match self.subscriptions.remove(&spec.id) {
@@ -1893,7 +1914,7 @@ impl PostprocessCoordinator {
         self.subscriptions = next;
         self.control
             .commit_pinned_question_revision()
-            .map_err(|_| SubmitError::GenerationOverflow)?;
+            .map_err(|error| noted_as(&error, SubmitError::GenerationOverflow))?;
         self.push_event(CoordinatorEventDto::ControlChanged(Box::new(
             self.control.snapshot().clone(),
         )));
@@ -2552,7 +2573,7 @@ impl PostprocessCoordinator {
             {
                 active.cancel.cancel(reason);
                 if let Some(boundary) = active.final_boundary.as_ref() {
-                    let _ = self.store.abandon_final(boundary);
+                    noted(self.store.abandon_final(boundary), "abandon_final");
                 }
             }
         }
@@ -2565,7 +2586,10 @@ impl PostprocessCoordinator {
             .map(|(call_id, _)| call_id.clone())
             .collect::<Vec<_>>();
         for call_id in pending_live {
-            let _ = self.acknowledge_live_application(&call_id, Err(ErrorCode::Superseded));
+            noted(
+                self.acknowledge_live_application(&call_id, Err(ErrorCode::Superseded)),
+                "acknowledge_live_application",
+            );
         }
         let mut retained = VecDeque::with_capacity(self.queue.len());
         let mut removed = Vec::new();
@@ -2607,10 +2631,9 @@ impl PostprocessCoordinator {
                 DispatchOutcome::Waiting
             };
         };
-        let mut queued = self
-            .queue
-            .remove(index)
-            .expect("selected queue index exists");
+        let Some(mut queued) = self.queue.remove(index) else {
+            return DispatchOutcome::Waiting;
+        };
         let call_id = queued.submission.request.call_id.clone();
         let lane = queued.submission.request.lane;
         if queued.stage == QueueStage::WaitingIdentical {
@@ -2726,13 +2749,19 @@ impl PostprocessCoordinator {
         if queued.stage == QueueStage::NeedsAuth {
             if is_vertex(&queued.submission.request) {
                 if lane.is_automatic() {
-                    let pending = VertexAutoPending::new(
+                    let pending = match VertexAutoPending::new(
                         lane,
                         queued.sequence,
                         queued.submission.request.fence.clone(),
                         queued.submission.request.deadline,
-                    )
-                    .expect("automatic lane accepted by Vertex pending");
+                    ) {
+                        Ok(pending) => pending,
+                        Err(error) => {
+                            let code = noted_as(&error, ErrorCode::Internal);
+                            self.finish_queued_failure(&queued, code);
+                            return DispatchOutcome::Failed { call_id, code };
+                        }
+                    };
                     let intent = self.vertex.intend_auto_dispatch(pending);
                     if let Some(warning) = intent.warning {
                         self.push_event(CoordinatorEventDto::Notice(NoticeDto {
@@ -2937,7 +2966,7 @@ impl PostprocessCoordinator {
             lane,
             state: match lane {
                 Lane::Final => LaneStateDto::Finalizing,
-                _ => LaneStateDto::Rewriting,
+                Lane::Live | Lane::PinnedQuestion | Lane::AdHocQuestion => LaneStateDto::Rewriting,
             },
             code: None,
             fence: ui_fence(&submission.request.fence),
@@ -2978,10 +3007,9 @@ impl PostprocessCoordinator {
             // blocked. Its late secret-free completion has no state to mutate.
             return DispatchOutcome::Waiting;
         };
-        let mut queued = self
-            .queue
-            .remove(index)
-            .expect("matched prepare queue index");
+        let Some(mut queued) = self.queue.remove(index) else {
+            return DispatchOutcome::Waiting;
+        };
         let call_id = queued.submission.request.call_id.clone();
         let lane = queued.submission.request.lane;
         self.publish_provider_credential(&queued, preparation.projected_credential);
@@ -3279,7 +3307,10 @@ impl PostprocessCoordinator {
         let validated = match validate_output(&queued.submission, output) {
             Ok(output) => output,
             Err(code) => {
-                let _ = self.store.evict_corrupt(queued.submission.request_key);
+                noted(
+                    self.store.evict_corrupt(queued.submission.request_key),
+                    "evict_corrupt",
+                );
                 self.finish_queued_failure(&queued, code);
                 return DispatchOutcome::Failed { call_id, code };
             }
@@ -3344,14 +3375,18 @@ impl PostprocessCoordinator {
             && let Err(code) = self.prepare_waiting_final_group(&queued.submission.request.group_id)
         {
             if let Some(boundary) = final_boundary.as_ref() {
-                let _ = self.store.abandon_final(boundary);
+                noted(self.store.abandon_final(boundary), "abandon_final");
             }
             self.finish_queued_failure(&queued, code);
             return DispatchOutcome::Failed { call_id, code };
         }
         match queued.submission.request.lane {
             Lane::Final => {
-                let boundary = final_boundary.expect("Final cache hit prepared a journal");
+                let Some(boundary) = final_boundary else {
+                    let code = ErrorCode::Internal;
+                    self.finish_queued_failure(&queued, code);
+                    return DispatchOutcome::Failed { call_id, code };
+                };
                 self.awaiting_final_apply.insert(
                     call_id.clone(),
                     AwaitingFinalApply {
@@ -3366,7 +3401,7 @@ impl PostprocessCoordinator {
                     .insert(call_id.clone(), telemetry.clone());
             }
             Lane::PinnedQuestion | Lane::AdHocQuestion => {
-                let _ = self.store.record_terminal(&telemetry);
+                noted(self.store.record_terminal(&telemetry), "record_terminal");
                 self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
                 self.finish_question_success(&call_id, &validated, &telemetry);
                 self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
@@ -3516,20 +3551,18 @@ impl PostprocessCoordinator {
             })
             .or_else(|| deadline_expired.then_some(CancellationReason::Deadline));
 
-        let (terminal_usage, latency, cache, output, provider_error) = match result {
+        let (terminal_usage, latency, cache, output) = match result {
             Ok(terminal) => (
                 terminal.usage,
                 terminal.latency,
                 terminal.cache,
-                Some(terminal.output),
-                None,
+                Ok(terminal.output),
             ),
             Err(error) => (
                 observed_usage.unwrap_or_else(NormalizedUsage::unknown),
                 LatencyFields::default(),
                 CacheObservation::None,
-                None,
-                Some(error.code),
+                Err(error.code),
             ),
         };
         let usage = if terminal_usage == NormalizedUsage::unknown() {
@@ -3556,7 +3589,7 @@ impl PostprocessCoordinator {
                 ?lane,
                 ?reason,
                 provider_sent,
-                result_ok = provider_error.is_none() && output.is_some(),
+                result_ok = output.is_ok(),
                 "hosted result discarded"
             );
             let telemetry = self.telemetry_for_ticket(
@@ -3572,56 +3605,57 @@ impl PostprocessCoordinator {
                 dispatched_at,
             );
             if let Some(boundary) = final_boundary.as_ref() {
-                let _ = self.store.abandon_final(boundary);
+                noted(self.store.abandon_final(boundary), "abandon_final");
             }
-            let _ = self.store.record_terminal(&telemetry);
+            noted(self.store.record_terminal(&telemetry), "record_terminal");
             self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
             self.finish_question_failure(&call_id, code, &telemetry);
             self.after_lane_completion(lane);
             return CompletionOutcome::Discarded { call_id, code };
         }
 
-        if let Some(code) = provider_error {
-            tracing::warn!(
-                target: "corti::hosted",
-                call_id = %call_id,
-                ?lane,
-                ?code,
-                provider_sent,
-                "hosted call failed"
-            );
-            if code == ErrorCode::AuthRejected {
-                self.reject_provider_credential(&ticket);
+        let output = match output {
+            Ok(output) => output,
+            Err(code) => {
+                tracing::warn!(
+                    target: "corti::hosted",
+                    call_id = %call_id,
+                    ?lane,
+                    ?code,
+                    provider_sent,
+                    "hosted call failed"
+                );
+                if code == ErrorCode::AuthRejected {
+                    self.reject_provider_credential(&ticket);
+                }
+                let telemetry = self.telemetry_for_ticket(
+                    &ticket,
+                    TerminalOutcomeDto::Failed,
+                    Some(code),
+                    provider_sent,
+                    false,
+                    cache,
+                    usage,
+                    cost,
+                    latency,
+                    dispatched_at,
+                );
+                if let Some(boundary) = final_boundary.as_ref() {
+                    noted(self.store.abandon_final(boundary), "abandon_final");
+                }
+                noted(self.store.record_terminal(&telemetry), "record_terminal");
+                self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
+                self.finish_question_failure(&call_id, code, &telemetry);
+                self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
+                    lane,
+                    state: LaneStateDto::Failed,
+                    code: Some(code),
+                    fence: ui_fence(&ticket.call.request.fence),
+                }));
+                self.after_lane_completion(lane);
+                return CompletionOutcome::Failed { call_id, code };
             }
-            let telemetry = self.telemetry_for_ticket(
-                &ticket,
-                TerminalOutcomeDto::Failed,
-                Some(code),
-                provider_sent,
-                false,
-                cache,
-                usage,
-                cost,
-                latency,
-                dispatched_at,
-            );
-            if let Some(boundary) = final_boundary.as_ref() {
-                let _ = self.store.abandon_final(boundary);
-            }
-            let _ = self.store.record_terminal(&telemetry);
-            self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
-            self.finish_question_failure(&call_id, code, &telemetry);
-            self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
-                lane,
-                state: LaneStateDto::Failed,
-                code: Some(code),
-                fence: ui_fence(&ticket.call.request.fence),
-            }));
-            self.after_lane_completion(lane);
-            return CompletionOutcome::Failed { call_id, code };
-        }
-
-        let output = output.expect("successful terminal has output");
+        };
         let cache_output = output.clone();
         let validated = match validate_output(&ticket.call, output) {
             Ok(output) => output,
@@ -3639,9 +3673,9 @@ impl PostprocessCoordinator {
                     dispatched_at,
                 );
                 if let Some(boundary) = final_boundary.as_ref() {
-                    let _ = self.store.abandon_final(boundary);
+                    noted(self.store.abandon_final(boundary), "abandon_final");
                 }
-                let _ = self.store.record_terminal(&telemetry);
+                noted(self.store.record_terminal(&telemetry), "record_terminal");
                 self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
                 self.finish_question_failure(&call_id, code, &telemetry);
                 self.after_lane_completion(lane);
@@ -3671,12 +3705,12 @@ impl PostprocessCoordinator {
         });
         if commit.is_err() {
             if let Some(boundary) = final_boundary.as_ref() {
-                let _ = self.store.abandon_final(boundary);
+                noted(self.store.abandon_final(boundary), "abandon_final");
             }
             let mut failed = telemetry.clone();
             failed.outcome = TerminalOutcomeDto::Failed;
             failed.error = Some(ErrorCode::Cache);
-            let _ = self.store.record_terminal(&failed);
+            noted(self.store.record_terminal(&failed), "record_terminal");
             self.push_terminal_events(&failed, AccountingFinalityDto::Final);
             self.finish_question_failure(&call_id, ErrorCode::Cache, &failed);
             self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
@@ -3710,7 +3744,12 @@ impl PostprocessCoordinator {
         }
         match lane {
             Lane::Final => {
-                let boundary = final_boundary.expect("Final provider result committed a journal");
+                let Some(boundary) = final_boundary else {
+                    let code = ErrorCode::Internal;
+                    self.finish_question_failure(&call_id, code, &telemetry);
+                    self.after_lane_completion(lane);
+                    return CompletionOutcome::Failed { call_id, code };
+                };
                 self.awaiting_final_apply.insert(
                     call_id.clone(),
                     AwaitingFinalApply {
@@ -3725,7 +3764,7 @@ impl PostprocessCoordinator {
                     .insert(call_id.clone(), telemetry.clone());
             }
             Lane::PinnedQuestion | Lane::AdHocQuestion => {
-                let _ = self.store.record_terminal(&telemetry);
+                noted(self.store.record_terminal(&telemetry), "record_terminal");
                 self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
                 self.finish_question_success(&call_id, &validated, &telemetry);
                 self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
@@ -3806,7 +3845,7 @@ impl PostprocessCoordinator {
                 };
                 telemetry.error = Some(code);
                 telemetry.late_content_discarded = true;
-                let _ = self.store.record_terminal(&telemetry);
+                noted(self.store.record_terminal(&telemetry), "record_terminal");
                 self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
                 self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
                     lane: Lane::Live,
@@ -3824,7 +3863,7 @@ impl PostprocessCoordinator {
         if let Some(active) = self.active.get(call_id) {
             let canceled = active.cancel.cancel(reason);
             if canceled && let Some(boundary) = active.final_boundary.as_ref() {
-                let _ = self.store.abandon_final(boundary);
+                noted(self.store.abandon_final(boundary), "abandon_final");
             }
             return canceled;
         }
@@ -3833,12 +3872,17 @@ impl PostprocessCoordinator {
             .iter()
             .position(|queued| &queued.submission.request.call_id == call_id)
         {
-            let queued = self.queue.remove(index).expect("queue index exists");
+            let Some(queued) = self.queue.remove(index) else {
+                return false;
+            };
             self.finish_queued_canceled(&queued, reason);
             return true;
         }
         if let Some(awaiting) = self.awaiting_final_apply.remove(call_id) {
-            let _ = self.store.abandon_final(&awaiting.boundary);
+            noted(
+                self.store.abandon_final(&awaiting.boundary),
+                "abandon_final",
+            );
             return true;
         }
         false
@@ -3869,7 +3913,7 @@ impl PostprocessCoordinator {
                 .fence_controls_are_current(Lane::Final, &entry.application_fence)
         }) {
             for entry in &awaiting {
-                let _ = self.store.abandon_final(&entry.boundary);
+                noted(self.store.abandon_final(&entry.boundary), "abandon_final");
             }
             return Err(CoordinatorError::StaleApplication);
         }
@@ -3879,7 +3923,7 @@ impl PostprocessCoordinator {
             .collect::<Vec<_>>();
         self.store
             .mark_final_group_applied(&boundaries)
-            .map_err(|_| CoordinatorError::Store)
+            .map_err(CoordinatorError::Store)
     }
 
     pub fn mark_final_checkpointed(&mut self, call_id: &CallId) -> Result<(), CoordinatorError> {
@@ -3904,11 +3948,11 @@ impl PostprocessCoordinator {
             // boundaries by the content-free call ids and make acknowledgement retryable after restart.
             self.store
                 .recover_final_boundaries(call_ids)
-                .map_err(|_| CoordinatorError::Store)?
+                .map_err(CoordinatorError::Store)?
         };
         self.store
             .mark_final_group_checkpointed(&boundaries)
-            .map_err(|_| CoordinatorError::Store)?;
+            .map_err(CoordinatorError::Store)?;
         if let Some(entries) = awaiting {
             for entry in entries {
                 self.push_terminal_events(&entry.terminal, AccountingFinalityDto::Final);
@@ -3938,7 +3982,7 @@ impl PostprocessCoordinator {
         let record = self
             .store
             .recover_final(recording_id)
-            .map_err(|_| CoordinatorError::Store)?;
+            .map_err(CoordinatorError::Store)?;
         Ok(match record {
             None
             | Some(FinalRecoveryRecord {
@@ -4116,7 +4160,7 @@ impl PostprocessCoordinator {
                 );
                 active.cancel.cancel(CancellationReason::Deadline);
                 if let Some(boundary) = active.final_boundary.as_ref() {
-                    let _ = self.store.abandon_final(boundary);
+                    noted(self.store.abandon_final(boundary), "abandon_final");
                 }
             }
         }
@@ -4139,7 +4183,7 @@ impl PostprocessCoordinator {
             if matches(active.context.lane) {
                 active.cancel.cancel(reason);
                 if let Some(boundary) = active.final_boundary.as_ref() {
-                    let _ = self.store.abandon_final(boundary);
+                    noted(self.store.abandon_final(boundary), "abandon_final");
                 }
             }
         }
@@ -4150,7 +4194,10 @@ impl PostprocessCoordinator {
                 .cloned()
                 .collect::<Vec<_>>();
             for call_id in pending_live {
-                let _ = self.acknowledge_live_application(&call_id, Err(ErrorCode::Superseded));
+                noted(
+                    self.acknowledge_live_application(&call_id, Err(ErrorCode::Superseded)),
+                    "acknowledge_live_application",
+                );
             }
         }
         let mut retained = VecDeque::with_capacity(self.queue.len());
@@ -4192,8 +4239,9 @@ impl PostprocessCoordinator {
         else {
             return;
         };
-        let queued = self.queue.remove(index).expect("queue index exists");
-        self.finish_queued_failure(&queued, code);
+        if let Some(queued) = self.queue.remove(index) {
+            self.finish_queued_failure(&queued, code);
+        }
     }
 
     fn finish_queued_canceled(&mut self, queued: &QueuedCall, reason: CancellationReason) {
@@ -4203,7 +4251,7 @@ impl PostprocessCoordinator {
             .then(|| final_boundary(&queued.submission))
             .filter(|_| queued.final_prepared)
         {
-            let _ = self.store.abandon_final(&boundary);
+            noted(self.store.abandon_final(&boundary), "abandon_final");
         }
         let telemetry = self.telemetry_for_queued(
             queued,
@@ -4217,7 +4265,7 @@ impl PostprocessCoordinator {
             LatencyFields::default(),
             None,
         );
-        let _ = self.store.record_terminal(&telemetry);
+        noted(self.store.record_terminal(&telemetry), "record_terminal");
         self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
         self.finish_question_failure(&queued.submission.request.call_id, code, &telemetry);
     }
@@ -4228,8 +4276,12 @@ impl PostprocessCoordinator {
             .then(|| final_boundary(&queued.submission))
             .filter(|_| queued.final_prepared)
         {
-            let _ = self.store.abandon_final(&boundary);
+            noted(self.store.abandon_final(&boundary), "abandon_final");
         }
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "every code that isn't a stop is a failure"
+        )]
         let outcome = match code {
             ErrorCode::Timeout => TerminalOutcomeDto::Timeout,
             ErrorCode::Canceled => TerminalOutcomeDto::Canceled,
@@ -4248,7 +4300,7 @@ impl PostprocessCoordinator {
             LatencyFields::default(),
             None,
         );
-        let _ = self.store.record_terminal(&telemetry);
+        noted(self.store.record_terminal(&telemetry), "record_terminal");
         self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
         self.finish_question_failure(&queued.submission.request.call_id, code, &telemetry);
         self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
@@ -4338,7 +4390,10 @@ impl PostprocessCoordinator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate fact of the request, and no caller holds them grouped"
+    )]
     fn telemetry_for_queued(
         &self,
         queued: &QueuedCall,
@@ -4381,7 +4436,10 @@ impl PostprocessCoordinator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate fact of the request, and no caller holds them grouped"
+    )]
     fn telemetry_for_ticket(
         &self,
         ticket: &DispatchTicket,
@@ -4529,7 +4587,8 @@ fn validate_output(
 ) -> Result<ValidatedOutput, ErrorCode> {
     match (submission.request.lane, output) {
         (Lane::Live | Lane::Final, ProviderOutput::Rewrite(output)) => {
-            let bytes = serde_json::to_vec(&output).map_err(|_| ErrorCode::MalformedOutput)?;
+            let bytes = serde_json::to_vec(&output)
+                .map_err(|error| noted_as(&error, ErrorCode::MalformedOutput))?;
             let validated: ValidatedRewrite = parse_and_validate_rewrite(
                 &bytes,
                 &submission.request.targets,
@@ -4538,15 +4597,15 @@ fn validate_output(
                     catalog_max_output_bytes: submission.catalog_max_output_bytes,
                 },
             )
-            .map_err(|_| ErrorCode::MalformedOutput)?;
+            .map_err(|error| noted_as(&error, ErrorCode::MalformedOutput))?;
             let rows = validated
                 .apply_to(&submission.request.targets)
-                .map_err(|_| ErrorCode::MalformedOutput)?;
+                .map_err(|error| noted_as(&error, ErrorCode::MalformedOutput))?;
             Ok(ValidatedOutput::Rewrite { rows })
         }
         (Lane::AdHocQuestion | Lane::PinnedQuestion, ProviderOutput::Question(question)) => {
-            let bytes =
-                serde_json::to_vec(&question.output).map_err(|_| ErrorCode::MalformedOutput)?;
+            let bytes = serde_json::to_vec(&question.output)
+                .map_err(|error| noted_as(&error, ErrorCode::MalformedOutput))?;
             let validated: ValidatedQuestion = parse_and_validate_question(
                 &bytes,
                 &submission.request.context,
@@ -4556,7 +4615,7 @@ fn validate_output(
                     .min(submission.catalog_max_output_bytes)
                     .min(MAX_VISIBLE_ASSISTANT_BYTES),
             )
-            .map_err(|_| ErrorCode::MalformedOutput)?;
+            .map_err(|error| noted_as(&error, ErrorCode::MalformedOutput))?;
             Ok(ValidatedOutput::Question {
                 answer: validated.answer().to_owned(),
                 cited_row_ids: validated.cited_row_ids().to_vec(),
@@ -4567,7 +4626,10 @@ fn validate_output(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate fact of the request, and no caller holds them grouped"
+)]
 fn estimate_cost(
     pricing: &dyn PricingCatalog,
     descriptor: &ProviderDescriptor,
@@ -4612,7 +4674,11 @@ fn cancellation_outcome(reason: CancellationReason) -> (TerminalOutcomeDto, Erro
             (TerminalOutcomeDto::Superseded, ErrorCode::Superseded)
         }
         CancellationReason::Deadline => (TerminalOutcomeDto::Timeout, ErrorCode::Timeout),
-        _ => (TerminalOutcomeDto::Canceled, ErrorCode::Canceled),
+        CancellationReason::Explicit
+        | CancellationReason::MasterDisabled
+        | CancellationReason::LaneDisabled
+        | CancellationReason::SessionEnded
+        | CancellationReason::Shutdown => (TerminalOutcomeDto::Canceled, ErrorCode::Canceled),
     }
 }
 
@@ -4695,8 +4761,10 @@ impl CoordinatorIngress {
         let (reply, receive) = std::sync::mpsc::channel();
         self.sender
             .send(HotPathCommand::Barrier { reply })
-            .map_err(|_| IngressError::Disconnected)?;
-        receive.recv().map_err(|_| IngressError::Disconnected)
+            .map_err(|std::sync::mpsc::SendError(_)| IngressError::Disconnected)?;
+        receive
+            .recv()
+            .map_err(|std::sync::mpsc::RecvError| IngressError::Disconnected)
     }
 }
 
@@ -4717,7 +4785,9 @@ impl ProviderEventSink for BoundedProviderEventSink {
     fn emit(&self, event: ProviderEvent) {
         // Provider workers are explicitly allowed to block off the capture/ASR path. A bounded blocking send
         // preserves terminal usage instead of allocating an unbounded event queue.
-        let _ = self.sender.send(event);
+        if self.sender.send(event).is_err() {
+            tracing::debug!(target: "corti::hosted", "the coordinator stopped before a provider event");
+        }
     }
 }
 
@@ -4736,6 +4806,18 @@ pub fn drain_provider_events(
             Err(TryRecvError::Disconnected) => return Ok(drained),
         }
     }
+}
+
+/// Logs a store or bookkeeping failure that doesn't change the outcome being reported.
+fn noted<T, E: fmt::Display>(result: Result<T, E>, step: &'static str) {
+    if let Err(error) = result {
+        tracing::warn!(target: "corti::hosted", step, %error, "hosted bookkeeping step failed");
+    }
+}
+
+fn noted_as<C: fmt::Display>(cause: &impl fmt::Display, outcome: C) -> C {
+    tracing::warn!(target: "corti::hosted", %cause, %outcome, "hosted step failed");
+    outcome
 }
 
 #[cfg(test)]
@@ -5053,9 +5135,9 @@ mod tests {
                 ProcessEpoch(77),
                 Arc::new(clock.clone()),
                 Arc::new(DigestKey::new([77; 32])),
-                Box::new(FakePersistence(persistence.clone())),
-                Box::new(FakeStore(store.clone())),
-                Box::new(FakeProviders(providers.clone())),
+                Box::new(FakePersistence(Arc::clone(&persistence))),
+                Box::new(FakeStore(Arc::clone(&store))),
+                Box::new(FakeProviders(Arc::clone(&providers))),
                 pricing,
             );
             Self {
@@ -5118,7 +5200,12 @@ mod tests {
                             queued.stage == QueueStage::Prepared
                                 && queued.eligible_at_micros <= self.clock.now()
                         }) => {}
-                    outcome => return outcome,
+                    outcome @ (DispatchOutcome::Ticket(_)
+                    | DispatchOutcome::CacheApply(_)
+                    | DispatchOutcome::Waiting
+                    | DispatchOutcome::Backpressured
+                    | DispatchOutcome::Failed { .. }
+                    | DispatchOutcome::Empty) => return outcome,
                 }
             }
         }
@@ -5214,8 +5301,10 @@ mod tests {
                 "fixture question",
                 false,
             )
+            .unwrap()
         } else {
             CanonicalPrompt::rewrite(&bank, "fixture steering", &context_rows, &target_rows)
+                .unwrap()
         };
         let request_key = RequestKey::derive(
             &DigestKey::new([9; 32]),
@@ -5327,10 +5416,10 @@ mod tests {
     }
 
     fn ticket(outcome: DispatchOutcome) -> DispatchTicket {
-        match outcome {
-            DispatchOutcome::Ticket(ticket) => ticket,
-            other => panic!("expected dispatch ticket, got {other:?}"),
-        }
+        let DispatchOutcome::Ticket(ticket) = outcome else {
+            panic!("expected dispatch ticket")
+        };
+        ticket
     }
 
     #[test]
@@ -5363,7 +5452,7 @@ mod tests {
             fresh
                 .coordinator
                 .apply_patch(ControlPatch::SetEgressAcknowledged(true)),
-            Err(ControlError::Persistence)
+            Err(ControlError::Persistence(ErrorCode::Cache))
         );
         assert!(!fresh.coordinator.control_snapshot().egress_acknowledged);
     }
@@ -5440,9 +5529,8 @@ mod tests {
             )
             .unwrap();
 
-        let apply = match harness.dispatch_next() {
-            DispatchOutcome::CacheApply(apply) => apply,
-            other => panic!("expected cache apply, got {other:?}"),
+        let DispatchOutcome::CacheApply(apply) = harness.dispatch_next() else {
+            panic!("expected cache apply")
         };
         assert!(apply.recovery_committed);
         assert!(harness.coordinator.application_is_current(&apply));
@@ -5686,15 +5774,14 @@ mod tests {
             .unwrap();
         harness.clock.advance(LIVE_DEBOUNCE_MICROS);
         let dispatched = ticket(harness.dispatch_next());
-        let apply = match harness.coordinator.complete(
+        let CompletionOutcome::Apply(apply) = harness.coordinator.complete(
             dispatched,
             Ok(terminal(
                 rewrite_output(&target, "fixture clean"),
                 complete_usage(),
             )),
-        ) {
-            CompletionOutcome::Apply(apply) => apply,
-            other => panic!("expected application boundary, got {other:?}"),
+        ) else {
+            panic!("expected application boundary")
         };
         let before_ack = harness.coordinator.take_events();
         assert!(!before_ack.iter().any(|event| matches!(
@@ -6556,9 +6643,12 @@ mod tests {
             .coordinator
             .take_events()
             .into_iter()
-            .filter_map(|event| match event {
-                CoordinatorEventDto::Accounting(event) => Some(event),
-                _ => None,
+            .filter_map(|event| {
+                if let CoordinatorEventDto::Accounting(event) = event {
+                    Some(event)
+                } else {
+                    None
+                }
             })
             .collect();
         assert!(
@@ -6665,9 +6755,12 @@ mod tests {
             .coordinator
             .take_events()
             .into_iter()
-            .filter_map(|event| match event {
-                CoordinatorEventDto::Notice(notice) => Some(notice),
-                _ => None,
+            .filter_map(|event| {
+                if let CoordinatorEventDto::Notice(notice) = event {
+                    Some(notice)
+                } else {
+                    None
+                }
             })
             .collect();
         assert_eq!(notices.len(), 1);

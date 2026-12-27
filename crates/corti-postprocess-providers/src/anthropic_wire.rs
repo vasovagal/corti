@@ -9,6 +9,7 @@ use corti_postprocess::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::cause::coded;
 use crate::{
     common::{TextCollector, emit, json_bytes},
     schema::output_schema,
@@ -131,7 +132,7 @@ impl AnthropicStreamState {
         clock: &dyn Clock,
     ) -> Result<(), WireFailure> {
         let envelope: AnthropicEnvelope = serde_json::from_str(&event.data)
-            .map_err(|_| WireFailure::new(ErrorCode::MalformedOutput, true))?;
+            .map_err(|error| WireFailure::new(coded(&error, ErrorCode::MalformedOutput), true))?;
         if event
             .event
             .as_deref()
@@ -147,8 +148,10 @@ impl AnthropicStreamState {
                 if self.started {
                     return Err(WireFailure::new(ErrorCode::MalformedOutput, true));
                 }
-                let payload: AnthropicMessageStart = serde_json::from_str(&event.data)
-                    .map_err(|_| WireFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: AnthropicMessageStart =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        WireFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if self
                     .expect_model
                     .as_ref()
@@ -174,8 +177,10 @@ impl AnthropicStreamState {
                 if !self.started || self.open_text_index.is_some() || self.text_block_seen {
                     return Err(WireFailure::new(ErrorCode::MalformedOutput, true));
                 }
-                let payload: AnthropicBlockStart = serde_json::from_str(&event.data)
-                    .map_err(|_| WireFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: AnthropicBlockStart =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        WireFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if payload.content_block.kind != "text" {
                     return Err(WireFailure::new(ErrorCode::MalformedOutput, true));
                 }
@@ -186,8 +191,10 @@ impl AnthropicStreamState {
                     .map_err(|error| WireFailure::new(error.code, true))?;
             }
             "content_block_delta" => {
-                let payload: AnthropicBlockDelta = serde_json::from_str(&event.data)
-                    .map_err(|_| WireFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: AnthropicBlockDelta =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        WireFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if self.open_text_index != Some(payload.index) || payload.delta.kind != "text_delta"
                 {
                     return Err(WireFailure::new(ErrorCode::MalformedOutput, true));
@@ -197,8 +204,10 @@ impl AnthropicStreamState {
                     .map_err(|error| WireFailure::new(error.code, true))?;
             }
             "content_block_stop" => {
-                let payload: AnthropicBlockStop = serde_json::from_str(&event.data)
-                    .map_err(|_| WireFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: AnthropicBlockStop =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        WireFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if self.open_text_index != Some(payload.index) {
                     return Err(WireFailure::new(ErrorCode::MalformedOutput, true));
                 }
@@ -208,8 +217,10 @@ impl AnthropicStreamState {
                 if !self.started || self.open_text_index.is_some() {
                     return Err(WireFailure::new(ErrorCode::MalformedOutput, true));
                 }
-                let payload: AnthropicMessageDelta = serde_json::from_str(&event.data)
-                    .map_err(|_| WireFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: AnthropicMessageDelta =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        WireFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if let Some(reason) = payload.delta.stop_reason {
                     if self
                         .stop_reason
@@ -258,7 +269,7 @@ impl AnthropicStreamState {
             }
             "error" => {
                 let payload: AnthropicErrorEvent = serde_json::from_str(&event.data)
-                    .map_err(|_| WireFailure::new(ErrorCode::Provider, true))?;
+                    .map_err(|error| WireFailure::new(coded(&error, ErrorCode::Provider), true))?;
                 return Err(WireFailure {
                     code: anthropic_error_code(&payload.error.kind),
                     usage: self.usage.normalized(false).ok(),
@@ -319,7 +330,7 @@ impl AnthropicUsageValues {
             reasoning_tokens: self.reasoning_tokens,
             usage_complete: complete,
         })
-        .map_err(|_| ErrorCode::MalformedOutput)
+        .map_err(|error| coded(&error, ErrorCode::MalformedOutput))
     }
 }
 

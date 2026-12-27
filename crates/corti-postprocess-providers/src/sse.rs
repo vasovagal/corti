@@ -1,5 +1,6 @@
 use std::str;
 
+use crate::cause::coded;
 use corti_postprocess::{ErrorCode, PostprocessError};
 
 const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
@@ -99,7 +100,9 @@ impl SseDecoder {
         let mut event = None;
         let mut data = Vec::new();
         for line in lines {
-            let line = str::from_utf8(&line).map_err(|_| malformed())?;
+            let line = str::from_utf8(&line).map_err(|error| {
+                PostprocessError::from(coded(&error, ErrorCode::MalformedOutput))
+            })?;
             if line.starts_with(':') {
                 continue;
             }

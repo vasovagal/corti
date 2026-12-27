@@ -514,7 +514,7 @@ fn production_preflight_rejects_small_wire_large_owner_expansion_before_decode()
     let nested = format!("{}null{}", "{\"unknown\":".repeat(130), "}".repeat(130));
     assert_eq!(
         preflight::check(nested.as_bytes(), DEFAULT_OWNED_CAP),
-        Err(Error::InvalidDocument)
+        Err(Error::Json(serde_json::error::Category::Syntax))
     );
 }
 

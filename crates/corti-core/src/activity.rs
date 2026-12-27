@@ -110,7 +110,7 @@ struct Bin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivityInputError {
     Closed,
-    InvalidQuality,
+    InvalidQuality(QualityError),
     InvalidEpoch,
     InvalidAvailability,
     UnexpectedTrack,
@@ -267,7 +267,7 @@ impl Activity {
     }
 
     fn complete_bin(&mut self, epoch: Epoch, emit: &mut impl FnMut(SuspectedRun) -> bool) {
-        self.last_levels = Some(self.levels(true));
+        self.last_levels = self.levels(true);
         increment(&mut self.completed_bins, &mut self.facts.counter_saturated);
         let zero =
             epoch.tap_expected && self.bin.tap_observed == epoch.rate && !self.bin.tap_nonzero;
@@ -304,10 +304,11 @@ impl Activity {
         };
     }
 
-    fn levels(&self, complete_second: bool) -> ActivityLevels {
+    fn levels(&self, complete_second: bool) -> Option<ActivityLevels> {
+        let epoch = self.epoch?.id;
         let b = self.bin;
-        ActivityLevels {
-            epoch: self.epoch.expect("levels require an observed epoch").id,
+        Some(ActivityLevels {
+            epoch,
             start: b.start,
             end: self.cursor,
             complete_second,
@@ -319,12 +320,12 @@ impl Activity {
                 .then(|| b.tap_energy / f64::from(b.tap_observed)),
             mic_peak: (b.mic_observed != 0).then_some(b.mic_peak),
             tap_peak: (b.tap_observed != 0).then_some(b.tap_peak),
-        }
+        })
     }
 
     fn seal_partial(&mut self) {
         if self.bin.frames != 0 {
-            self.last_levels = Some(self.levels(false));
+            self.last_levels = self.levels(false);
         }
         self.bin = Bin {
             start: self.cursor,
@@ -394,6 +395,7 @@ struct PublishedRun {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct RunPublication {
+    failure: Option<QualityError>,
     run: Option<PublishedRun>,
     omitted_runs: u64,
     counter_saturated: bool,
@@ -435,7 +437,7 @@ impl ChannelActivity {
     ) -> Result<(), ActivityInputError> {
         record
             .validate()
-            .map_err(|_| ActivityInputError::InvalidQuality)?;
+            .map_err(ActivityInputError::InvalidQuality)?;
         let previous = self.epoch;
         let epoch = block.epoch;
         let mut emit = |run| {
@@ -487,7 +489,11 @@ impl ChannelActivity {
             );
         }
         self.publish_facts(record);
-        result
+        result?;
+        match self.publication.failure.take() {
+            Some(error) => Err(ActivityInputError::InvalidQuality(error)),
+            None => Ok(()),
+        }
     }
 
     /// The endpoint must come from the independently checked complete input extent, not the last
@@ -509,7 +515,10 @@ impl ChannelActivity {
             )
         });
         self.publish_facts(record);
-        Ok(())
+        match self.publication.failure.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     fn publish_facts(&self, record: &mut QualityRecord) {
@@ -589,14 +598,14 @@ fn publish_run(
             &mut publication.omitted_runs,
             &mut publication.counter_saturated,
         );
-        record
-            .observe_activity_omissions(
-                scope,
-                input,
-                publication.omitted_runs,
-                publication.counter_saturated,
-            )
-            .expect("valid activity record");
+        if let Err(error) = record.observe_activity_omissions(
+            scope,
+            input,
+            publication.omitted_runs,
+            publication.counter_saturated,
+        ) {
+            publication.failure = Some(error);
+        }
     }
     publication.run = Some(PublishedRun {
         epoch: run.epoch.id,

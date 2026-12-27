@@ -15,15 +15,17 @@
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
 use aws_sdk_transcribe::types::{
     LanguageCode, Media, MediaFormat, Settings, TranscriptionJobStatus,
 };
-use corti_core::{DiarizedTranscript, RecordingMeta};
+use corti_core::{DiarizedTranscript, ErrorChain, RecordingMeta};
 use corti_transcribe::Transcriber;
 
+mod error;
 mod parse;
 mod wav;
+
+pub use error::{AwsError, Result};
 
 /// Tunables for the AWS Transcribe backend. Construct via [`AwsOptions::new`] (sets the required bucket)
 /// and override fields as needed; [`Default`] is provided for ergonomic struct-update syntax.
@@ -114,21 +116,28 @@ impl AwsTranscriber {
     /// Both deletes are attempted; any failure is returned after the other object has also been tried.
     pub fn cleanup_staged(&self, job_name: &str) -> Result<()> {
         if self.opts.bucket.is_empty() {
-            bail!("AwsOptions.bucket is empty — set the S3 bucket to clean staged audio");
+            return Err(AwsError::MissingBucket {
+                purpose: "clean staged audio",
+            });
         }
         let job = sanitize(job_name);
         let (in_key, out_key) = object_keys(&self.opts.key_prefix, &job);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .context("building tokio runtime for AWS cleanup")?;
+            .map_err(|source| AwsError::Runtime {
+                purpose: "AWS cleanup",
+                source,
+            })?;
         rt.block_on(self.cleanup_objects(&in_key, &out_key))
     }
 
     /// The full async pipeline: attach-or-stage → poll → fetch → parse → clean up.
     async fn run(&self, audio: &Path) -> Result<DiarizedTranscript> {
         if self.opts.bucket.is_empty() {
-            bail!("AwsOptions.bucket is empty — set the S3 bucket to stage audio in");
+            return Err(AwsError::MissingBucket {
+                purpose: "stage audio in",
+            });
         }
 
         // A caller-supplied `job_name` makes the job and staged keys stable. Resolve it before touching the
@@ -167,7 +176,14 @@ impl AwsTranscriber {
                 // cost; retries of queued/in-progress/completed jobs read the small WAV header above.
                 let (pcm_path, sample_rate, channels) = wav::to_pcm16_temp(audio)?;
                 let upload = self.upload(&pcm_path, &in_key).await;
-                let _ = std::fs::remove_file(&pcm_path);
+                if let Err(error) = std::fs::remove_file(&pcm_path) {
+                    tracing::warn!(
+                        target: "corti::transcribe::aws",
+                        job,
+                        %error,
+                        "failed to remove the re-encoded upload copy"
+                    );
+                }
                 upload?;
                 let multichannel = channels >= 2;
                 self.start_job(&job, &in_key, &out_key, sample_rate, multichannel)
@@ -191,7 +207,7 @@ impl AwsTranscriber {
             tracing::warn!(
                 target: "corti::transcribe::aws",
                 job,
-                error = %format!("{e:#}"),
+                error = %ErrorChain(&e),
                 "failed to clean up staged S3 objects"
             );
         }
@@ -219,7 +235,7 @@ impl AwsTranscriber {
             {
                 Ok(StableJobState::Missing)
             }
-            Err(err) => Err(err).context("probing stable Transcribe job"),
+            Err(err) => Err(AwsError::ProbeJob(Box::new(err))),
         }
     }
 
@@ -227,7 +243,10 @@ impl AwsTranscriber {
         let bytes = std::fs::metadata(pcm_path).map(|m| m.len()).unwrap_or(0);
         let body = aws_sdk_s3::primitives::ByteStream::from_path(pcm_path)
             .await
-            .with_context(|| format!("reading {} for upload", pcm_path.display()))?;
+            .map_err(|source| AwsError::ReadUpload {
+                path: pcm_path.to_path_buf(),
+                source,
+            })?;
         let started = std::time::Instant::now();
         self.s3
             .put_object()
@@ -236,7 +255,11 @@ impl AwsTranscriber {
             .body(body)
             .send()
             .await
-            .with_context(|| format!("uploading s3://{}/{key}", self.opts.bucket))?;
+            .map_err(|source| AwsError::Upload {
+                bucket: self.opts.bucket.clone(),
+                key: key.to_owned(),
+                source: Box::new(source),
+            })?;
         tracing::info!(
             target: "corti::transcribe::aws",
             bucket = %self.opts.bucket,
@@ -289,7 +312,7 @@ impl AwsTranscriber {
                     error = %err,
                     "StartTranscriptionJob failed"
                 );
-                return Err(err).context("StartTranscriptionJob failed");
+                return Err(AwsError::StartJob(Box::new(err)));
             }
             tracing::info!(
                 target: "corti::transcribe::aws",
@@ -326,12 +349,9 @@ impl AwsTranscriber {
                 .await
                 .map_err(|e| {
                     tracing::error!(target: "corti::transcribe::aws", job, error = %e, "GetTranscriptionJob failed");
-                    e
-                })
-                .context("GetTranscriptionJob failed")?;
-            let tjob = resp
-                .transcription_job()
-                .context("GetTranscriptionJob returned no job")?;
+                    AwsError::GetJob(Box::new(e))
+                })?;
+            let tjob = resp.transcription_job().ok_or(AwsError::NoJob)?;
             match tjob.transcription_job_status() {
                 Some(TranscriptionJobStatus::Completed) => {
                     tracing::info!(
@@ -348,13 +368,15 @@ impl AwsTranscriber {
                     // Only a stable durable name must be freed for retry. A fresh CLI/example attempt will
                     // mint another name and must not acquire an unnecessary DeleteTranscriptionJob grant.
                     if should_reset_terminal_job(self.opts.job_name.as_deref()) {
-                        self.delete_terminal_job(job).await.with_context(|| {
-                            format!(
-                                "deleting terminal AWS job {job} before retry (failure: {reason})"
-                            )
+                        self.delete_terminal_job(job).await.map_err(|source| {
+                            AwsError::ResetFailedJob {
+                                job: job.to_owned(),
+                                reason: reason.to_owned(),
+                                source: Box::new(source),
+                            }
                         })?;
                     }
-                    bail!("transcription job failed: {reason}");
+                    return Err(AwsError::JobFailed(reason.to_owned()));
                 }
                 // Queued / InProgress / None / future variants: keep waiting.
                 _ => {
@@ -365,10 +387,7 @@ impl AwsTranscriber {
                             max_wait_ms = self.opts.max_wait.as_millis() as u64,
                             "transcription job did not finish before deadline"
                         );
-                        bail!(
-                            "transcription job did not finish within {:?}",
-                            self.opts.max_wait
-                        );
+                        return Err(AwsError::DeadlineExceeded(self.opts.max_wait));
                     }
                     tokio::time::sleep(self.opts.poll_interval).await;
                 }
@@ -394,19 +413,24 @@ impl AwsTranscriber {
                     .is_some_and(|service| service.is_no_such_key()) =>
             {
                 if should_reset_terminal_job(self.opts.job_name.as_deref()) {
-                    self.delete_terminal_job(job).await.with_context(|| {
-                        format!("deleting completed AWS job {job} whose output is missing")
+                    self.delete_terminal_job(job).await.map_err(|source| {
+                        AwsError::ResetOutputlessJob {
+                            job: job.to_owned(),
+                            source: Box::new(source),
+                        }
                     })?;
                 }
-                bail!(
-                    "completed transcription output s3://{}/{out_key} is missing",
-                    self.opts.bucket
-                );
+                return Err(AwsError::OutputMissing {
+                    bucket: self.opts.bucket.clone(),
+                    key: out_key.to_owned(),
+                });
             }
             Err(err) => {
                 tracing::error!(target: "corti::transcribe::aws", bucket = %self.opts.bucket, key = out_key, error = %err, "fetching transcript failed");
-                return Err(err).with_context(|| {
-                    format!("fetching transcript s3://{}/{out_key}", self.opts.bucket)
+                return Err(AwsError::Fetch {
+                    bucket: self.opts.bucket.clone(),
+                    key: out_key.to_owned(),
+                    source: Box::new(err),
                 });
             }
         };
@@ -414,7 +438,7 @@ impl AwsTranscriber {
             .body
             .collect()
             .await
-            .context("reading transcript body")?
+            .map_err(AwsError::ReadTranscript)?
             .into_bytes();
         tracing::info!(
             target: "corti::transcribe::aws",
@@ -437,7 +461,7 @@ impl AwsTranscriber {
             .transcription_job_name(job)
             .send()
             .await
-            .context("DeleteTranscriptionJob failed")?;
+            .map_err(|source| AwsError::DeleteJob(Box::new(source)))?;
         tracing::info!(
             target: "corti::transcribe::aws",
             job,
@@ -453,9 +477,10 @@ impl AwsTranscriber {
             (Ok(()), Ok(())) => Ok(()),
             (Err(a), Ok(())) => Err(a),
             (Ok(()), Err(b)) => Err(b),
-            (Err(a), Err(b)) => {
-                anyhow::bail!("input cleanup failed: {a:#}; output cleanup failed: {b:#}")
-            }
+            (Err(input), Err(output)) => Err(AwsError::CleanUp {
+                input: Box::new(input),
+                output: Box::new(output),
+            }),
         }
     }
 
@@ -466,7 +491,11 @@ impl AwsTranscriber {
             .key(key)
             .send()
             .await
-            .with_context(|| format!("deleting s3://{}/{key}", self.opts.bucket))?;
+            .map_err(|source| AwsError::DeleteObject {
+                bucket: self.opts.bucket.clone(),
+                key: key.to_owned(),
+                source: Box::new(source),
+            })?;
         tracing::info!(
             target: "corti::transcribe::aws",
             bucket = %self.opts.bucket,
@@ -478,11 +507,16 @@ impl AwsTranscriber {
 }
 
 impl Transcriber for AwsTranscriber {
+    type Error = AwsError;
+
     fn transcribe(&self, audio: &Path, _meta: &RecordingMeta) -> Result<DiarizedTranscript> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .context("building tokio runtime for AWS Transcribe")?;
+            .map_err(|source| AwsError::Runtime {
+                purpose: "AWS Transcribe",
+                source,
+            })?;
         rt.block_on(self.run(audio))
     }
 }

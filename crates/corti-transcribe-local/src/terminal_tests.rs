@@ -6,8 +6,8 @@ fn observed_fixture() -> (Fixture, Arc<Mutex<Probe>>) {
     let mut f = fixture(true);
     let probe = Arc::new(Mutex::new(Probe::default()));
     f.live.vad = Box::new(Counted {
-        inner: Box::new(PendingSegmenter::new(probe.clone())),
-        calls: f.calls.clone(),
+        inner: Box::new(PendingSegmenter::new(Arc::clone(&probe))),
+        calls: Arc::clone(&f.calls),
     });
     (f, probe)
 }
@@ -160,7 +160,7 @@ fn terminal_zero_only_and_nonzero_vad_negative_are_complete_without_asr() {
     let mut f = fixture(true);
     let accepted = Arc::new(Mutex::new(0));
     f.live.vad = Box::new(Negative {
-        accepted: accepted.clone(),
+        accepted: Arc::clone(&accepted),
     });
     push(&mut f.live, &vec![0.25; 20_000], 16_000);
     assert_eq!(

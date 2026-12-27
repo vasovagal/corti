@@ -12,6 +12,7 @@ use std::fmt;
 use corti_postprocess::SupportTier;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::Value;
+use thiserror::Error;
 
 /// Current shape of the object below the note's `corti` frontmatter key.
 pub const SCHEMA_VERSION: u32 = 2;
@@ -310,16 +311,23 @@ impl AppliedPostprocessProvenance {
                     return Err(AppliedPostprocessError::AppliedOutcomeWithoutText);
                 }
             }
-            _ => {
+            AppliedPostprocessState::Live
+            | AppliedPostprocessState::LiveMixed
+            | AppliedPostprocessState::Final => {
+                let (Some(provider), Some(transport), Some(model)) =
+                    (&self.provider, &self.transport, &self.model)
+                else {
+                    return Err(AppliedPostprocessError::IncompleteAppliedMetadata);
+                };
                 if provider_fields_present.into_iter().any(|present| !present) {
                     return Err(AppliedPostprocessError::IncompleteAppliedMetadata);
                 }
                 if self.support_tier == Some(SupportTier::Blocked) {
                     return Err(AppliedPostprocessError::BlockedSupportTier);
                 }
-                validate_metadata(self.provider.as_deref().expect("checked above"))?;
-                validate_metadata(self.transport.as_deref().expect("checked above"))?;
-                validate_metadata(self.model.as_deref().expect("checked above"))?;
+                validate_metadata(provider)?;
+                validate_metadata(transport)?;
+                validate_metadata(model)?;
             }
         }
         Ok(())
@@ -333,40 +341,23 @@ fn validate_metadata(value: &str) -> Result<(), AppliedPostprocessError> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AppliedPostprocessError {
+    #[error("postprocess fingerprint is not an opaque HMAC-SHA-256 value")]
     InvalidFingerprint,
+    #[error("postprocess metadata is empty, oversized, or contains controls")]
     InvalidMetadata,
+    #[error("applied postprocess metadata requires an applied state")]
     MissingAppliedState,
+    #[error("applied postprocess metadata is incomplete")]
     IncompleteAppliedMetadata,
+    #[error("provider metadata must be omitted when no hosted text was applied")]
     MetadataWithoutAppliedText,
+    #[error("an applied final outcome requires applied hosted text")]
     AppliedOutcomeWithoutText,
+    #[error("a blocked provider cannot have applied hosted text")]
     BlockedSupportTier,
 }
-
-impl fmt::Display for AppliedPostprocessError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::InvalidFingerprint => {
-                "postprocess fingerprint is not an opaque HMAC-SHA-256 value"
-            }
-            Self::InvalidMetadata => {
-                "postprocess metadata is empty, oversized, or contains controls"
-            }
-            Self::MissingAppliedState => "applied postprocess metadata requires an applied state",
-            Self::IncompleteAppliedMetadata => "applied postprocess metadata is incomplete",
-            Self::MetadataWithoutAppliedText => {
-                "provider metadata must be omitted when no hosted text was applied"
-            }
-            Self::AppliedOutcomeWithoutText => {
-                "an applied final outcome requires applied hosted text"
-            }
-            Self::BlockedSupportTier => "a blocked provider cannot have applied hosted text",
-        })
-    }
-}
-
-impl std::error::Error for AppliedPostprocessError {}
 
 /// Durable generation identity filed with one transcript.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

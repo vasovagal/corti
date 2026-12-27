@@ -83,8 +83,8 @@ impl RewriteValidationLimits {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ValidationError {
-    #[error("output is not valid strict JSON/UTF-8")]
-    MalformedJson,
+    #[error("output is not valid strict JSON/UTF-8: {0:?}")]
+    MalformedJson(serde_json::error::Category),
     #[error("output schema version is unsupported")]
     UnsupportedSchema,
     #[error("request target ids are invalid or duplicated")]
@@ -204,8 +204,8 @@ pub fn parse_and_validate_rewrite(
     targets: &[TranscriptRow],
     limits: RewriteValidationLimits,
 ) -> Result<ValidatedRewrite, ValidationError> {
-    let output: RewriteOutput =
-        serde_json::from_slice(bytes).map_err(|_| ValidationError::MalformedJson)?;
+    let output: RewriteOutput = serde_json::from_slice(bytes)
+        .map_err(|error| ValidationError::MalformedJson(error.classify()))?;
     validate_rewrite(output, targets, limits)
 }
 
@@ -283,8 +283,8 @@ pub fn parse_and_validate_question(
     expected_context_truncated: bool,
     max_answer_bytes: usize,
 ) -> Result<ValidatedQuestion, ValidationError> {
-    let output: QuestionOutput =
-        serde_json::from_slice(bytes).map_err(|_| ValidationError::MalformedJson)?;
+    let output: QuestionOutput = serde_json::from_slice(bytes)
+        .map_err(|error| ValidationError::MalformedJson(error.classify()))?;
     if output.schema != QUESTION_SCHEMA_VERSION {
         return Err(ValidationError::UnsupportedSchema);
     }
@@ -499,7 +499,7 @@ mod tests {
             ),
             (
                 br#"{"schema":1,"replacements":[],"provider_body":"forbidden"}"#,
-                ValidationError::MalformedJson,
+                ValidationError::MalformedJson(serde_json::error::Category::Data),
             ),
         ];
         for (bytes, expected) in cases {
@@ -539,7 +539,9 @@ mod tests {
         let targets = [row("r-1", "one")];
         assert_eq!(
             parse_and_validate_rewrite(&[0xff, 0xfe], &targets, limits()),
-            Err(ValidationError::MalformedJson)
+            Err(ValidationError::MalformedJson(
+                serde_json::error::Category::Syntax
+            ))
         );
         let aggregate_limits = RewriteValidationLimits {
             request_max_output_bytes: 1,

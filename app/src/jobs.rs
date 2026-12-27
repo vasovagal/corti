@@ -183,7 +183,7 @@ pub(crate) fn complete_with_retained_quality(
         merge_historical_quality(&mut quality.quality, checkpoint)?;
     }
     crate::transcribe::persist_recording_quality(id, audio, &quality)?;
-    queue.complete_with_note(id, note)
+    Ok(queue.complete_with_note(id, note)?)
 }
 
 pub(crate) fn retry_payload_with_note(
@@ -1318,14 +1318,14 @@ mod tests {
             let mut rearms = 0;
             let result = manual_retry_payload(&queue, &aws_id, &aws_audio).and_then(|next| {
                 rearms += 1;
-                queue.retry_rearm_recording(
+                Ok(queue.retry_rearm_recording(
                     &aws_id,
                     JobStatus::PendingTranscription,
                     RETRY_TRANSCRIPTION,
                     &next,
                     5,
                     Utc::now(),
-                )
+                )?)
             });
             assert!(result.is_err());
             assert_eq!(rearms, 0);

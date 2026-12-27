@@ -243,7 +243,12 @@ impl Default for LexiconDocument {
 
 impl LexiconDocument {
     pub fn empty() -> Self {
-        Self::from_rules(0, Vec::new()).expect("an empty rule list is valid")
+        Self {
+            schema: LEXICON_SCHEMA,
+            revision: 0,
+            rules: Vec::new(),
+            content_digest: digest_of(&[]),
+        }
     }
 
     /// A document from validated rules; duplicate `from` (case-insensitively) keeps the last one.
@@ -371,6 +376,14 @@ fn digest_of(rules: &[LexiconRule]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_empty_document_equals_one_built_from_no_rules() {
+        assert_eq!(
+            LexiconDocument::empty(),
+            LexiconDocument::from_rules(0, Vec::new()).unwrap()
+        );
+    }
 
     fn rule(from: &str, to: &str) -> LexiconRule {
         LexiconRule::new(from, to, RuleSource::Review, "2026-09-24T00:00:00Z").unwrap()

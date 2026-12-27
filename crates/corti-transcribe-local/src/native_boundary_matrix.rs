@@ -382,7 +382,10 @@ fn run_cell(
                     }) {
                         BoundaryProgress::OldSettled(actual) => assert_eq!(actual, *token),
                         BoundaryProgress::Waiting => settled = false,
-                        other => panic!("native boundary did not settle: {other:?}"),
+                        other @ (BoundaryProgress::TerminalUnsettled(_)
+                        | BoundaryProgress::Ended) => {
+                            panic!("native boundary did not settle: {other:?}")
+                        }
                     }
                     run.drain();
                 }

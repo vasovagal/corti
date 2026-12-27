@@ -131,7 +131,7 @@ struct FakeCredentials {
 impl ApiKeySource for FakeCredentials {
     fn resolve(&mut self) -> Result<ApiKey, CredentialError> {
         self.state.resolves.fetch_add(1, Ordering::SeqCst);
-        ApiKey::new("synthetic-fixture-api-key").map_err(|_| CredentialError::Unavailable)
+        Ok(ApiKey::new("synthetic-fixture-api-key").unwrap())
     }
 
     fn mark_rejected(&mut self) {
@@ -146,8 +146,7 @@ struct FakeAdcCredentials {
 impl AdcAccessTokenSource for FakeAdcCredentials {
     fn resolve_access_token(&mut self) -> Result<AdcAccessToken, CredentialError> {
         self.state.resolves.fetch_add(1, Ordering::SeqCst);
-        let token = AccessToken::new("synthetic-fixture-adc-access-token")
-            .map_err(|_| CredentialError::Unavailable)?;
+        let token = AccessToken::new("synthetic-fixture-adc-access-token").unwrap();
         Ok(AdcAccessToken::new(token, Some(9_999_999)))
     }
 
@@ -169,7 +168,7 @@ impl FakeTransportHandle {
         }));
         (
             Self {
-                state: state.clone(),
+                state: Arc::clone(&state),
             },
             FakeTransport { state },
         )
@@ -362,9 +361,12 @@ impl CollectingSink {
     fn text(&self) -> String {
         self.events()
             .into_iter()
-            .filter_map(|event| match event.kind {
-                ProviderEventKind::TextDelta(delta) => Some(delta.into_string()),
-                _ => None,
+            .filter_map(|event| {
+                if let ProviderEventKind::TextDelta(delta) = event.kind {
+                    Some(delta.into_string())
+                } else {
+                    None
+                }
             })
             .collect()
     }
@@ -402,7 +404,7 @@ impl ProviderCacheKeySource for FixedCacheKey {
 fn credentials() -> (Arc<CredentialState>, Box<dyn ApiKeySource>) {
     let state = Arc::new(CredentialState::default());
     (
-        state.clone(),
+        Arc::clone(&state),
         Box::new(FakeCredentials { state }) as Box<dyn ApiKeySource>,
     )
 }
@@ -441,7 +443,8 @@ fn hosted_request(
         "Use concise synthetic prose.",
         &[],
         std::slice::from_ref(&target),
-    );
+    )
+    .unwrap();
     let descriptor = transport.descriptor();
     HostedRequest {
         call_id: corti_postprocess::CallId::new("synthetic-call-id").unwrap(),
@@ -751,7 +754,7 @@ fn vertex_adapter_with(
         Box::new(transport),
         Box::new(FakeClock::new(100)),
         Box::new(FakeAdcCredentials {
-            state: state.clone(),
+            state: Arc::clone(&state),
         }),
         metadata,
         models,
@@ -1809,13 +1812,13 @@ struct FakeAwsCredentials {
 impl AwsCredentialSource for FakeAwsCredentials {
     fn resolve(&mut self) -> Result<AwsCredentials, CredentialError> {
         self.state.resolves.fetch_add(1, Ordering::SeqCst);
-        AwsCredentials::new(
+        Ok(AwsCredentials::new(
             "AKIDSYNTHETICFIXTURE",
             "synthetic-fixture-secret-access-key",
             self.session_token.clone(),
             None,
         )
-        .map_err(|_| CredentialError::Unavailable)
+        .unwrap())
     }
 
     fn mark_rejected(&mut self) {
@@ -1855,7 +1858,7 @@ fn bedrock_adapter_with_session(
         Box::new(FakeClock::new(100)),
         Box::new(FakeWallClock),
         Box::new(FakeAwsCredentials {
-            state: state.clone(),
+            state: Arc::clone(&state),
             session_token,
         }),
     );
@@ -2068,7 +2071,9 @@ fn bedrock_converse_stream_shape_yields_text_deltas_and_terminal_usage() {
         corti_postprocess::ProviderOutput::Rewrite(output) => {
             assert_eq!(output.replacements.len(), 1);
         }
-        other => panic!("unexpected output {other:?}"),
+        other @ corti_postprocess::ProviderOutput::Question(_) => {
+            panic!("unexpected output {other:?}")
+        }
     }
 
     let captured = handle.captured();
@@ -2503,11 +2508,13 @@ fn openai_reasoning_models_get_low_effort_and_dated_snapshots_are_accepted() {
         "gpt-5.6-luna",
         ProviderCacheMode::Off,
     );
-    let _ = adapter.execute(
-        &request,
-        &CancellationToken::new(),
-        &CollectingSink::default(),
-    );
+    adapter
+        .execute(
+            &request,
+            &CancellationToken::new(),
+            &CollectingSink::default(),
+        )
+        .ok();
     let captured = handle.captured();
     let body = captured[1].body.as_ref().unwrap();
     assert_eq!(body["reasoning"]["effort"], "low");
@@ -2530,11 +2537,13 @@ fn vertex_gemini_thinking_control_follows_the_id_class_and_the_adapter_policy() 
         );
         // The served model in the shared fixture does not match these ids; only the request body
         // matters here, and it is captured before the response is parsed.
-        let _ = adapter.execute(
-            &request,
-            &CancellationToken::new(),
-            &CollectingSink::default(),
-        );
+        adapter
+            .execute(
+                &request,
+                &CancellationToken::new(),
+                &CollectingSink::default(),
+            )
+            .ok();
         let captured = handle.captured();
         captured.last().unwrap().body.clone().unwrap()
     }

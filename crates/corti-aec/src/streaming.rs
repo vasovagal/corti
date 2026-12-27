@@ -650,10 +650,6 @@ impl StreamingAec {
     /// `suppress`: apply residual spectral subtraction.
     /// `suppress_w`: which `W` the suppression gain reads — the live adapting weights, or the end-of-warmup
     /// frozen snapshot (the opening uses the snapshot, the offline-frozen-`W` analog).
-    // The block kernel reads/writes several length-`b`/`m` arrays in lockstep by index (mic_blk, cur,
-    // espec, yspec, clean, w_sup); a single enumerate can't span them, and the explicit index mirrors the
-    // offline `run_pass`/`suppression_pass` math 1:1, so keep the range loops.
-    #[allow(clippy::needless_range_loop)]
     fn process_block(
         &mut self,
         mic_blk: &[f32],

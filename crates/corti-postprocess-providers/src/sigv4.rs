@@ -10,8 +10,9 @@ use std::fmt;
 use corti_postprocess::{ErrorCode, PostprocessError};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::cause::coded;
 use crate::transport::{HttpMethod, HttpRequest, SecretString};
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -260,15 +261,15 @@ pub(crate) fn sign_request(
     let mut request = request
         .with_public_header("x-amz-date", timestamp.amz_date.clone())
         .and_then(|request| request.with_public_header("x-amz-content-sha256", payload_hash))
-        .map_err(|_| PostprocessError::from(ErrorCode::Internal))?;
+        .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?;
     if let Some(token) = credentials.session_token.as_deref() {
         request = request
             .with_secret_header("x-amz-security-token", SecretString::new(token))
-            .map_err(|_| PostprocessError::from(ErrorCode::Internal))?;
+            .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?;
     }
     request
         .with_secret_header("authorization", authorization)
-        .map_err(|_| ErrorCode::Internal.into())
+        .map_err(|error| coded(&error, ErrorCode::Internal).into())
 }
 
 fn method_name(method: HttpMethod) -> &'static str {
@@ -397,7 +398,15 @@ fn derive_signing_key(secret: &str, date_stamp: &str, region: &str, service: &st
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    // HMAC hashes a key longer than its block and zero-pads a shorter one.
+    let mut block = Zeroizing::new([0_u8; 64]);
+    if key.len() > block.len() {
+        let digest = Sha256::digest(key);
+        block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut mac = HmacSha256::new((&*block).into());
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
 }

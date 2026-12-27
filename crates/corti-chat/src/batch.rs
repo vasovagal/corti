@@ -208,7 +208,9 @@ impl<T> LiveBatcher<T> {
             {
                 break;
             }
-            let pending = self.pending.pop_front().expect("front was present");
+            let Some(pending) = self.pending.pop_front() else {
+                break;
+            };
             bytes = next_bytes;
             items.push(pending.item);
         }
@@ -226,8 +228,9 @@ impl<T> LiveBatcher<T> {
     pub fn release_overdue(&mut self, now_micros: u64) -> Option<ReleasedBacklog<T>> {
         let mut items = Vec::new();
         let mut reason = None;
-        while self.pending.len() > self.policy.max_backlog_rows {
-            let pending = self.pending.pop_front().expect("len > 0");
+        while self.pending.len() > self.policy.max_backlog_rows
+            && let Some(pending) = self.pending.pop_front()
+        {
             items.push(pending.item);
             reason = Some(BacklogReleaseReason::TooManyRows);
         }
@@ -237,7 +240,9 @@ impl<T> LiveBatcher<T> {
             {
                 break;
             }
-            let pending = self.pending.pop_front().expect("front was present");
+            let Some(pending) = self.pending.pop_front() else {
+                break;
+            };
             items.push(pending.item);
             reason.get_or_insert(BacklogReleaseReason::TooOld);
         }

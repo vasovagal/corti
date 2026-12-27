@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use crate::error::Result;
 use corti_transcribe::decode::{DecodeErrorCategory, DecodeReport, RegionOutcome, RegionStatus};
 use corti_transcribe::segment::{SpeakerTurn, Word};
 use sherpa_onnx::{OfflineSpeakerDiarization, VoiceActivityDetector};
@@ -686,7 +686,7 @@ impl LiveEngine {
     /// Spawn a [`LiveTranscriber`] for one channel: a fresh Silero VAD sharing the resident recognizer.
     pub fn channel(&self) -> Result<LiveTranscriber> {
         let vad = engine::build_vad(&self.models, self.vad_threshold, self.vad_min_silence)?;
-        Ok(LiveTranscriber::from_pinned_vad(self.rec.clone(), vad))
+        Ok(LiveTranscriber::from_pinned_vad(Arc::clone(&self.rec), vad))
     }
 
     /// Whether this engine loaded the optional far-end diarizer.
@@ -898,7 +898,7 @@ mod stream {
             Err(_) => live.poll_words().unwrap_or_default(),
         };
         if !tail.is_empty() {
-            let _ = words_tx.send(tail);
+            words_tx.send(tail).ok();
         }
     }
 
@@ -971,12 +971,13 @@ mod stream {
                             report: std::mem::take(&mut state.report),
                             decode_complete: state.decode_complete,
                             worker_failed: state.worker_failed,
-                            dropped: this.dropped.clone(),
+                            dropped: Arc::clone(&this.dropped),
                         });
                     }
                     Poll::Ready(None)
                 }
-                other => other,
+                Poll::Ready(Some(words)) => Poll::Ready(Some(words)),
+                Poll::Pending => Poll::Pending,
             }
         }
     }
@@ -994,10 +995,10 @@ mod stream {
         lock_state(&state).collect(&mut live);
         // Preserve any already-decoded words even if the worker cannot be started.
         if let Some(words) = live.poll_words() {
-            let _ = words_tx.send(words);
+            words_tx.send(words).ok();
         }
-        let worker_state = state.clone();
-        let worker_dropped = dropped.clone();
+        let worker_state = Arc::clone(&state);
+        let worker_dropped = Arc::clone(&dropped);
         let worker = std::thread::Builder::new()
             .name("corti-live-asr".into())
             .spawn(move || {
@@ -1015,7 +1016,7 @@ mod stream {
         (
             LiveSink {
                 tx: audio_tx,
-                dropped: dropped.clone(),
+                dropped: Arc::clone(&dropped),
             },
             LiveWordStream {
                 rx: words_rx,
@@ -1149,7 +1150,7 @@ mod stream {
             let live = LiveTranscriber::with_parts(
                 Arc::new(Decoder {
                     plans,
-                    calls: calls.clone(),
+                    calls: Arc::clone(&calls),
                     block_first: block,
                 }),
                 Box::new(SegmenterFixture {
@@ -1157,7 +1158,7 @@ mod stream {
                     tail,
                     pending: None,
                     ready: VecDeque::new(),
-                    flushes: flushes.clone(),
+                    flushes: Arc::clone(&flushes),
                 }),
             );
             (live, calls, flushes)
@@ -1377,7 +1378,7 @@ mod stream {
         #[test]
         fn stream_unhandled_worker_panic_keeps_known_facts_and_reports_join_failure() {
             let state = Arc::new(Mutex::new(StreamState::default()));
-            let worker_state = state.clone();
+            let worker_state = Arc::clone(&state);
             let dropped = Arc::new(AtomicUsize::new(0));
             let (words_tx, words_rx) = tokio::sync::mpsc::unbounded_channel();
             let worker = std::thread::spawn(move || {
@@ -1853,7 +1854,7 @@ mod tests {
                 calls: std::sync::atomic::AtomicUsize::new(0),
             });
             let mut live = LiveTranscriber::with_parts(
-                decoder.clone(),
+                Arc::<FakeDecoder>::clone(&decoder),
                 Box::new(InvalidSegmenter { start, pcm: vec![] }),
             );
             live.vad_base_samples = base;
@@ -1875,7 +1876,7 @@ mod tests {
     fn resampler_failure_preserves_fractional_time_across_recovery_checkpoint_and_rate_change() {
         for chunks in [vec![44_101], vec![1; 44_101], vec![13, 509, 43_579]] {
             let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let factory_available = available.clone();
+            let factory_available = Arc::clone(&available);
             let mut live = fake_live(None, false, true);
             live.resampler_factory = Box::new(move |rate| {
                 factory_available
@@ -2197,12 +2198,12 @@ mod tests {
             three.resize(three.len() + rate as usize * 2, 0.0);
         }
         let baseline = Arc::new(WrappedNativeDecoder {
-            native: rec.clone(),
+            native: Arc::clone(&rec),
             fail_middle: false,
             receipts: std::sync::Mutex::new(vec![]),
         });
         let mut live = LiveTranscriber::with_parts(
-            baseline.clone(),
+            Arc::<WrappedNativeDecoder>::clone(&baseline),
             Box::new(engine::build_vad(&models, 0.5, 1.0).expect("baseline VAD")),
         );
         live.terminal.guard = Some(terminal::PINNED_GUARD);
@@ -2231,7 +2232,7 @@ mod tests {
             receipts: std::sync::Mutex::new(vec![]),
         });
         let mut live = LiveTranscriber::with_parts(
-            injected.clone(),
+            Arc::<WrappedNativeDecoder>::clone(&injected),
             Box::new(engine::build_vad(&models, 0.5, 1.0).expect("injected VAD")),
         );
         live.terminal.guard = Some(terminal::PINNED_GUARD);
@@ -2649,7 +2650,7 @@ mod tests {
 
         // Whole-channel live push, compared with both irregular pushes and the real batch entry below.
         let mut whole = LiveTranscriber::from_pinned_vad(
-            rec.clone(),
+            Arc::clone(&rec),
             engine::build_vad(&m, 0.5, 1.0).expect("vad"),
         );
         whole.push(&mono, rate);
@@ -2657,7 +2658,7 @@ mod tests {
 
         // Same audio in irregular chunks straddling 512-sample window boundaries.
         let mut chunked = LiveTranscriber::from_pinned_vad(
-            rec.clone(),
+            Arc::clone(&rec),
             engine::build_vad(&m, 0.5, 1.0).expect("vad"),
         );
         let mut i = 0;
@@ -2681,7 +2682,7 @@ mod tests {
         );
         let batch_pcm = engine::resample_to_16k(&mono, rate as i32).expect("batch resampler");
         let words_batch = engine::transcribe_channel(
-            rec.clone(),
+            Arc::clone(&rec),
             engine::build_vad(&m, 0.5, 1.0).expect("batch vad"),
             &batch_pcm,
         );
@@ -2794,7 +2795,7 @@ mod tests {
 
         let (m, rec) = verify_engine(&dir);
         let mut live = LiveTranscriber::from_pinned_vad(
-            rec.clone(),
+            Arc::clone(&rec),
             engine::build_vad(&m, 0.5, 1.0).expect("vad"),
         );
 

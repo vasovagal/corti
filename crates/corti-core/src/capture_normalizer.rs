@@ -21,46 +21,58 @@
 //! retain the unavailable mask and zero those frames after filtering too.
 
 use std::fmt;
+use std::num::TryFromIntError;
 
-use crate::capture_accounting::{FractionalFrameMapper, MAX_LOSS_FILL_SECONDS};
+use thiserror::Error;
+
+use crate::capture_accounting::{AccountingError, FractionalFrameMapper, MAX_LOSS_FILL_SECONDS};
 
 pub const MIN_NORMALIZATION_RATE_HZ: u32 = 8_000;
 pub const MAX_NORMALIZATION_RATE_HZ: u32 = 192_000;
 pub const MAX_NORMALIZATION_CHANNELS: usize = 64;
 pub const MAX_NORMALIZATION_RADIUS: usize = 384;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum NormalizationError {
+    #[error("capture normalization rate outside 8–192 kHz")]
     InvalidRate,
+    #[error("capture normalization channel count outside 1–64")]
     InvalidChannels,
+    #[error("capture normalization PCM has an incomplete frame")]
     InvalidPcmShape,
+    #[error("capture normalization received nonfinite changed-rate PCM")]
     NonFiniteSample,
+    #[error("capture normalization cannot represent a finite output sample")]
     NonFiniteOutput,
+    #[error("capture normalization arithmetic overflow")]
     ArithmeticOverflow,
+    #[error("capture normalization gap exceeds ten seconds; epoch required")]
     GapNeedsEpoch,
+    #[error("capture normalization epoch is already finished")]
     Finished,
+    #[error("capture normalization stopped after an emission failure")]
     Failed,
 }
 
-impl fmt::Display for NormalizationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::InvalidRate => "capture normalization rate outside 8–192 kHz",
-            Self::InvalidChannels => "capture normalization channel count outside 1–64",
-            Self::InvalidPcmShape => "capture normalization PCM has an incomplete frame",
-            Self::NonFiniteSample => "capture normalization received nonfinite changed-rate PCM",
-            Self::NonFiniteOutput => {
-                "capture normalization cannot represent a finite output sample"
-            }
-            Self::ArithmeticOverflow => "capture normalization arithmetic overflow",
-            Self::GapNeedsEpoch => "capture normalization gap exceeds ten seconds; epoch required",
-            Self::Finished => "capture normalization epoch is already finished",
-            Self::Failed => "capture normalization stopped after an emission failure",
-        })
+impl From<TryFromIntError> for NormalizationError {
+    fn from(_: TryFromIntError) -> Self {
+        Self::ArithmeticOverflow
     }
 }
 
-impl std::error::Error for NormalizationError {}
+impl From<AccountingError> for NormalizationError {
+    fn from(error: AccountingError) -> Self {
+        match error {
+            AccountingError::InvalidFormat => Self::InvalidRate,
+            AccountingError::InvalidCapacity
+            | AccountingError::EmptyCallback
+            | AccountingError::ArithmeticOverflow
+            | AccountingError::EpochIdExhausted
+            | AccountingError::AdmissionNotDrained
+            | AccountingError::Stopped => Self::ArithmeticOverflow,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum NormalizationFailure<E> {
@@ -71,6 +83,18 @@ pub enum NormalizationFailure<E> {
 impl<E> From<NormalizationError> for NormalizationFailure<E> {
     fn from(error: NormalizationError) -> Self {
         Self::Normalization(error)
+    }
+}
+
+impl<E> From<TryFromIntError> for NormalizationFailure<E> {
+    fn from(error: TryFromIntError) -> Self {
+        Self::Normalization(error.into())
+    }
+}
+
+impl<E> From<AccountingError> for NormalizationFailure<E> {
+    fn from(error: AccountingError) -> Self {
+        Self::Normalization(error.into())
     }
 }
 
@@ -145,8 +169,7 @@ impl CaptureRateNormalizer {
             channels,
             radius,
             cutoff: 0.45 * (f64::from(retained_rate_hz) / f64::from(source_rate_hz)).min(1.0),
-            mapper: FractionalFrameMapper::new(source_rate_hz, retained_rate_hz)
-                .map_err(|_| NormalizationError::InvalidRate)?,
+            mapper: FractionalFrameMapper::new(source_rate_hz, retained_rate_hz)?,
             emitted_frames: 0,
             history: vec![0.0; history_frames * channels],
             history_head: 0,
@@ -208,14 +231,11 @@ impl CaptureRateNormalizer {
         if self.radius != 0 && interleaved.iter().any(|sample| !sample.is_finite()) {
             return Err(NormalizationError::NonFiniteSample.into());
         }
-        let frames = u64::try_from(interleaved.len() / self.channels)
-            .map_err(|_| NormalizationError::ArithmeticOverflow)?;
+        let frames = u64::try_from(interleaved.len() / self.channels)?;
         self.checked_mapping(frames)?;
         for frame in interleaved.chunks_exact(self.channels) {
             let source_index = self.source_frames();
-            self.mapper
-                .push(1)
-                .map_err(|_| NormalizationError::ArithmeticOverflow)?;
+            self.mapper.push(1)?;
             self.consecutive_gap_frames = 0;
             if self.radius == 0 {
                 self.output.copy_from_slice(frame);
@@ -290,9 +310,7 @@ impl CaptureRateNormalizer {
         source_frames: u64,
     ) -> Result<FractionalFrameMapper, NormalizationError> {
         let mut mapper = self.mapper;
-        mapper
-            .push(source_frames)
-            .map_err(|_| NormalizationError::ArithmeticOverflow)?;
+        mapper.push(source_frames)?;
         Ok(mapper)
     }
 

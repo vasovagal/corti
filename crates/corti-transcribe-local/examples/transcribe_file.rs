@@ -10,17 +10,21 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
 use corti_core::{OwningApp, RecordingMeta};
 use corti_transcribe::Transcriber;
-use corti_transcribe_local::{LocalConfig, LocalTranscriber};
+use corti_transcribe_local::{LocalConfig, LocalError, LocalTranscriber};
 
-fn main() -> Result<()> {
+#[derive(Debug, thiserror::Error)]
+enum ExampleError {
+    #[error("usage: transcribe_file <recording.wav> [model_dir]")]
+    Usage,
+    #[error(transparent)]
+    Local(#[from] LocalError),
+}
+
+fn main() -> Result<(), ExampleError> {
     let mut args = std::env::args().skip(1);
-    let audio = PathBuf::from(
-        args.next()
-            .context("usage: transcribe_file <recording.wav> [model_dir]")?,
-    );
+    let audio = PathBuf::from(args.next().ok_or(ExampleError::Usage)?);
     let model_dir = args.next().map(PathBuf::from);
 
     let cfg = LocalConfig {

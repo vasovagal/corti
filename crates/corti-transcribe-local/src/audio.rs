@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{LocalError, Result};
 
 /// One recording, split into its two mono tracks at the source sample rate.
 pub struct TwoTrack {
@@ -19,8 +19,10 @@ pub struct TwoTrack {
 /// Read a 16-bit-int or 32-bit-float WAV and deinterleave it. A 1-channel WAV (tap-only / webinar) is treated
 /// as the far-end track with an empty mic track.
 pub fn read_two_track(path: &Path) -> Result<TwoTrack> {
-    let mut reader =
-        hound::WavReader::open(path).with_context(|| format!("opening WAV {}", path.display()))?;
+    let mut reader = hound::WavReader::open(path).map_err(|source| LocalError::OpenWav {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let spec = reader.spec();
     let sample_rate = spec.sample_rate as i32;
 
@@ -30,15 +32,21 @@ pub fn read_two_track(path: &Path) -> Result<TwoTrack> {
     let samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader
             .samples::<f32>()
-            .collect::<Result<_, _>>()
-            .context("decoding float WAV samples")?,
+            .collect::<Result<_, hound::Error>>()
+            .map_err(|source| LocalError::DecodeWav {
+                format: "float",
+                source,
+            })?,
         hound::SampleFormat::Int => {
             let max = (1i64 << (spec.bits_per_sample - 1)) as f32;
             reader
                 .samples::<i32>()
                 .map(|s| s.map(|v| v as f32 / max))
-                .collect::<Result<_, _>>()
-                .context("decoding int WAV samples")?
+                .collect::<Result<_, hound::Error>>()
+                .map_err(|source| LocalError::DecodeWav {
+                    format: "int",
+                    source,
+                })?
         }
     };
 
@@ -61,7 +69,7 @@ pub fn read_two_track(path: &Path) -> Result<TwoTrack> {
                 sample_rate,
             })
         }
-        n => bail!("unsupported channel count {n} (expected 1 or 2)"),
+        count => Err(LocalError::ChannelCount(count)),
     }
 }
 
@@ -103,7 +111,7 @@ mod tests {
             "them = ch1"
         );
 
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).ok();
     }
 
     /// The webinar regression: a tap-only recording is a 1-channel **int16** WAV (AEC is skipped, so it
@@ -130,7 +138,7 @@ mod tests {
         assert_eq!(t.them.len(), 3);
         assert!(close(t.them[0], 0.5) && close(t.them[1], -0.5) && close(t.them[2], 1.0));
 
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).ok();
     }
 
     /// No regression for the AEC-cleaned format: a 2-channel **float32** WAV still decodes.
@@ -155,6 +163,6 @@ mod tests {
         assert_eq!(t.mic, vec![0.5, 1.0]);
         assert_eq!(t.them, vec![-0.5, 0.0]);
 
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).ok();
     }
 }

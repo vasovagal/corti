@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use url::Url;
 
+use crate::cause::coded;
 use crate::{
     anthropic_wire::{AnthropicStreamState, AnthropicWire, WireFailure},
     common::{
@@ -118,11 +119,17 @@ impl VertexProjectMetadata {
     ) -> Result<Self, VertexConfigurationError> {
         let project_id = project_id.into();
         let region = region.into();
-        validate_project_id(&project_id).map_err(|_| VertexConfigurationError::InvalidProject)?;
-        validate_region(&region).map_err(|_| VertexConfigurationError::InvalidRegion)?;
-        if let Some(quota_project_id) = quota_project_id.as_deref() {
-            validate_project_id(quota_project_id)
-                .map_err(|_| VertexConfigurationError::InvalidQuotaProject)?;
+        if !is_valid_project_id(&project_id) {
+            return Err(VertexConfigurationError::InvalidProject);
+        }
+        if !is_valid_region(&region) {
+            return Err(VertexConfigurationError::InvalidRegion);
+        }
+        if quota_project_id
+            .as_deref()
+            .is_some_and(|project| !is_valid_project_id(project))
+        {
+            return Err(VertexConfigurationError::InvalidQuotaProject);
         }
         Ok(Self {
             project_id,
@@ -220,8 +227,9 @@ impl VertexModel {
         max_context_tokens: u64,
         max_output_tokens: u64,
     ) -> Result<Self, VertexConfigurationError> {
-        validate_model_id(exact_model_id.as_str())
-            .map_err(|_| VertexConfigurationError::InvalidModel)?;
+        if !is_valid_model_id(exact_model_id.as_str()) {
+            return Err(VertexConfigurationError::InvalidModel);
+        }
         if max_context_tokens == 0 || max_output_tokens == 0 {
             return Err(VertexConfigurationError::InvalidModelLimits);
         }
@@ -466,17 +474,17 @@ impl VertexRestAdapter {
             vertex_stream_url(&self.metadata, publisher, request.model.as_str())
                 .map_err(ExecFailure::from_error)?,
         )
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_public_header("accept", "text/event-stream")
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_public_header("content-type", "application/json")
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_access_token_header("authorization", token.into_token(), "Bearer ")
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?;
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?;
         if let Some(quota_project_id) = self.metadata.quota_project_id() {
             wire = wire
                 .with_public_header("x-goog-user-project", quota_project_id)
-                .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?;
+                .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?;
         }
         let wire = wire
             .with_json_body(body)
@@ -786,7 +794,9 @@ fn vertex_stream_url(
     publisher: VertexPublisher,
     model: &str,
 ) -> Result<Url, PostprocessError> {
-    validate_model_id(model).map_err(|_| PostprocessError::from(ErrorCode::ModelUnavailable))?;
+    if !is_valid_model_id(model) {
+        return Err(PostprocessError::from(ErrorCode::ModelUnavailable));
+    }
     let host = if metadata.region == "global" {
         "aiplatform.googleapis.com".to_owned()
     } else {
@@ -803,7 +813,7 @@ fn vertex_stream_url(
         metadata.region,
         publisher.path_segment()
     ))
-    .map_err(|_| ErrorCode::Internal.into())
+    .map_err(|error| coded(&error, ErrorCode::Internal).into())
 }
 
 struct VertexStreamState {
@@ -854,7 +864,7 @@ impl VertexStreamState {
             return Ok(());
         }
         let chunk: VertexGenerateChunk = serde_json::from_str(&event.data)
-            .map_err(|_| ExecFailure::new(ErrorCode::MalformedOutput, true))?;
+            .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true))?;
         if let Some(error) = chunk.error {
             return Err(ExecFailure::new(vertex_stream_error_code(&error), true));
         }
@@ -1060,7 +1070,7 @@ impl VertexUsageValues {
             reasoning_tokens: self.reasoning_tokens,
             usage_complete: complete,
         })
-        .map_err(|_| ErrorCode::MalformedOutput)
+        .map_err(|error| coded(&error, ErrorCode::MalformedOutput))
     }
 }
 
@@ -1245,7 +1255,7 @@ fn detail_has_quota_reason(value: &Value) -> bool {
         ),
         Value::Array(values) => values.iter().any(detail_has_quota_reason),
         Value::Object(values) => values.values().any(detail_has_quota_reason),
-        _ => false,
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
 
@@ -1253,8 +1263,8 @@ fn resource_tail(value: &str) -> &str {
     value.rsplit('/').next().unwrap_or(value)
 }
 
-fn validate_project_id(value: &str) -> Result<(), ()> {
-    if value.is_empty()
+fn is_valid_project_id(value: &str) -> bool {
+    !(value.is_empty()
         || value.len() > 128
         || !value
             .bytes()
@@ -1266,15 +1276,11 @@ fn validate_project_id(value: &str) -> Result<(), ()> {
         || !value
             .bytes()
             .last()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-    {
-        return Err(());
-    }
-    Ok(())
+            .is_some_and(|byte| byte.is_ascii_alphanumeric()))
 }
 
-fn validate_region(value: &str) -> Result<(), ()> {
-    if value.is_empty()
+fn is_valid_region(value: &str) -> bool {
+    !(value.is_empty()
         || value.len() > 63
         || !value
             .bytes()
@@ -1286,21 +1292,13 @@ fn validate_region(value: &str) -> Result<(), ()> {
         || !value
             .bytes()
             .last()
-            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-    {
-        return Err(());
-    }
-    Ok(())
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()))
 }
 
-fn validate_model_id(value: &str) -> Result<(), ()> {
-    if value.is_empty()
+fn is_valid_model_id(value: &str) -> bool {
+    !(value.is_empty()
         || value.len() > 256
         || !value
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'@'))
-    {
-        return Err(());
-    }
-    Ok(())
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'@')))
 }

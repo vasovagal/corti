@@ -54,11 +54,11 @@ impl Asr {
 /// Parse the [`crate::LocalConfig::asr_engine`] token. Empty means "the default" (sherpa) so an unset
 /// config value never errors; an unknown token is a hard error rather than a silent fallback — in a
 /// benchmark a silent fallback would mislabel every result.
-pub(crate) fn wants_ggml(engine: &str) -> anyhow::Result<bool> {
+pub(crate) fn wants_ggml(engine: &str) -> crate::Result<bool> {
     match engine {
         "" | crate::models::SHERPA_ASR_ENGINE => Ok(false),
         crate::models::GGML_ASR_ENGINE => Ok(true),
-        other => anyhow::bail!("unknown ASR engine `{other}` (expected `sherpa` or `ggml`)"),
+        other => Err(crate::LocalError::UnknownEngine(other.to_owned())),
     }
 }
 

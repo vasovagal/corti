@@ -113,8 +113,8 @@ impl KnownTransport {
             Self::BedrockRuntime => ("amazon", "bedrock_runtime"),
         };
         ProviderDescriptor {
-            provider: ProviderId::new(provider).expect("known provider id is valid"),
-            transport: TransportId::new(transport).expect("known transport id is valid"),
+            provider: ProviderId::known(provider),
+            transport: TransportId::known(transport),
             support_tier: self.support_tier(),
             billing_basis: self.billing_basis(),
             adapter_available: self.production_adapter_allowed(),
@@ -458,7 +458,11 @@ impl CancellationReason {
             | Self::WordBankChanged
             | Self::ModelChanged => ErrorCode::Superseded,
             Self::Deadline => ErrorCode::Timeout,
-            _ => ErrorCode::Canceled,
+            Self::Explicit
+            | Self::MasterDisabled
+            | Self::LaneDisabled
+            | Self::SessionEnded
+            | Self::Shutdown => ErrorCode::Canceled,
         }
     }
 }

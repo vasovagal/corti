@@ -51,8 +51,12 @@ impl TerminalState {
 impl LiveTranscriber {
     /// Count every native Accept, including ordinary/batch real input and retained replay.
     pub(super) fn accept_native_pcm(&mut self, pcm: &[f32]) {
-        let next = self.terminal.native_accepted.checked_add(pcm.len() as u64);
-        if next.is_none_or(|next| next > SIGNED_LIMIT) {
+        let next = self
+            .terminal
+            .native_accepted
+            .checked_add(pcm.len() as u64)
+            .filter(|next| *next <= SIGNED_LIMIT);
+        let Some(next) = next else {
             self.terminal.ownership_valid = false;
             self.report.omit_failure();
             self.decode_complete = false;
@@ -60,8 +64,8 @@ impl LiveTranscriber {
                 state.failed = Some(BoundaryError::EpochLimit);
             }
             return;
-        }
-        self.terminal.native_accepted = next.unwrap();
+        };
+        self.terminal.native_accepted = next;
         self.vad.accept(pcm);
     }
 
@@ -174,37 +178,40 @@ impl LiveTranscriber {
         let limit = self.boundary.as_ref().map_or(SIGNED_LIMIT, |state| {
             state.limits.max_epoch_samples.min(SIGNED_LIMIT)
         });
-        let reason = match self.terminal.guard {
-            None => Some(BoundaryError::UnprovenEofSuffix),
-            Some(guard) if guard > PINNED_GUARD => Some(BoundaryError::UnprovenEofSuffix),
-            Some(_) if !reconciled => Some(BoundaryError::MappingUnavailable),
+        let guard = match self.terminal.guard {
+            None => Err(BoundaryError::UnprovenEofSuffix),
+            Some(guard) if guard > PINNED_GUARD => Err(BoundaryError::UnprovenEofSuffix),
+            Some(_) if !reconciled => Err(BoundaryError::MappingUnavailable),
             Some(guard)
                 if native
                     .checked_add(guard as u64)
                     .is_none_or(|end| end > limit) =>
             {
-                Some(BoundaryError::EpochLimit)
+                Err(BoundaryError::EpochLimit)
             }
-            Some(_) => None,
+            Some(guard) => Ok(guard),
         };
-        if let Some(reason) = reason {
-            self.vad.flush();
-            self.drain_regions();
-            if !self.terminal.ownership_valid || !self.clock_available {
-                // The failing admission/mapping already recorded this loss; do not fabricate a
-                // second source span or conceal it by granting a current-epoch certificate.
-                if let Some(state) = &mut self.boundary {
-                    state.failed = Some(reason);
+        let guard = match guard {
+            Ok(guard) => guard,
+            Err(reason) => {
+                self.vad.flush();
+                self.drain_regions();
+                if !self.terminal.ownership_valid || !self.clock_available {
+                    // The failing admission/mapping already recorded this loss; do not fabricate a
+                    // second source span or conceal it by granting a current-epoch certificate.
+                    if let Some(state) = &mut self.boundary {
+                        state.failed = Some(reason);
+                    }
+                    return;
                 }
+                self.record_unproven(
+                    self.terminal.last_attempt_end.max(self.vad_base_samples),
+                    real_end,
+                    reason,
+                );
                 return;
             }
-            self.record_unproven(
-                self.terminal.last_attempt_end.max(self.vad_base_samples),
-                real_end,
-                reason,
-            );
-            return;
-        }
+        };
         if native == 0 {
             self.terminal.certified_end = Some(real_end);
             return;
@@ -213,7 +220,6 @@ impl LiveTranscriber {
         // R stays immutable. P>=B+A-575 and future starts>=P-5152. With A>=R-B+5727,
         // all real samples have been processed and every future new region starts at/after R.
         self.terminal.clip_end = Some(real_end);
-        let guard = self.terminal.guard.unwrap();
         for chunk in [0.0; PINNED_GUARD][..guard].chunks(VAD_WINDOW) {
             if let Some(state) = &mut self.boundary {
                 state.native_accepted += chunk.len() as u64;

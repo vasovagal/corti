@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 
-use corti_core::RecordingMode;
+use corti_core::{ErrorChain, RecordingMode};
 use corti_postprocess::BillingBasis;
 use corti_queue::{PostprocessCallRecord, Queue};
 use serde::Serialize;
@@ -64,7 +64,7 @@ pub fn list_recordings() -> Result<Vec<RecordingDto>, String> {
         Ok(q) => q,
         Err(_) => return Ok(Vec::new()),
     };
-    let rows = queue.all().map_err(|e| format!("{e:#}"))?;
+    let rows = queue.all().map_err(|e| ErrorChain(&e).to_string())?;
     let retries: Vec<(serde_json::Value, u32)> = queue
         .jobs()
         .active_for(jobs::RETRY_TRANSCRIPTION)
@@ -158,10 +158,10 @@ pub fn get_recording_postprocess_history(
     id: String,
     hosted: State<'_, crate::postprocess_app::HostedState>,
 ) -> Result<PostprocessHistoryDto, String> {
-    let queue = Queue::open_read_only().map_err(|e| format!("{e:#}"))?;
+    let queue = Queue::open_read_only().map_err(|e| ErrorChain(&e).to_string())?;
     let calls = queue
         .postprocess_history(&id)
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| ErrorChain(&e).to_string())?;
     let mut history = history_dto(calls);
     if !hosted.handle().snapshot().show_history_diagnostics {
         history.calls.clear();
@@ -290,10 +290,10 @@ pub fn open_note(path: String) -> Result<(), String> {
 /// Reveal a recording's audio file in Finder.
 #[tauri::command]
 pub fn reveal_audio(id: String) -> Result<(), String> {
-    let queue = Queue::open_read_only().map_err(|e| format!("{e:#}"))?;
+    let queue = Queue::open_read_only().map_err(|e| ErrorChain(&e).to_string())?;
     let job = queue
         .get(&id)
-        .map_err(|e| format!("{e:#}"))?
+        .map_err(|e| ErrorChain(&e).to_string())?
         .ok_or_else(|| format!("no recording {id}"))?;
     if !job.audio_path.exists() {
         return Err("the audio has already expired".to_string());

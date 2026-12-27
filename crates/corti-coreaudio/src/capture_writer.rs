@@ -1672,7 +1672,7 @@ mod tests {
         ) -> Result<(), QualityStoreError> {
             self.before_calls += 1;
             if self.fail_before == Some(self.before_calls) {
-                return Err(QualityStoreError::Write);
+                return Err(QualityStoreError::Write(std::io::ErrorKind::Other));
             }
             self.store.persist_before_audio(quality, frames)
         }
@@ -1685,7 +1685,7 @@ mod tests {
         }
         fn audio_durable(&mut self, frames: u64) -> Result<(), QualityStoreError> {
             if self.fail_complete {
-                return Err(QualityStoreError::FileSync);
+                return Err(QualityStoreError::FileSync(std::io::ErrorKind::Other));
             }
             self.store.complete_after_audio_sync(frames)
         }
@@ -1784,7 +1784,7 @@ mod tests {
                 frames: u64,
             ) -> Result<(), QualityStoreError> {
                 if quality.activity.get(ActivityScope::Capture).suspected() {
-                    return Err(QualityStoreError::Write);
+                    return Err(QualityStoreError::Write(std::io::ErrorKind::Other));
                 }
                 self.0.persist_before_audio(quality, frames)
             }
@@ -1845,7 +1845,7 @@ mod tests {
             8_000,
             None,
             None,
-            |_, _, _| Err(QualityStoreError::Write),
+            |_, _, _| Err(QualityStoreError::Write(std::io::ErrorKind::Other)),
         );
         assert!(result.is_err());
         assert!(!fixture.0.exists());

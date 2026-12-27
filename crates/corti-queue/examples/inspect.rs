@@ -6,8 +6,7 @@
 //! CORTI_DATA_DIR=/tmp/corti-data cargo run -p corti-queue --example inspect
 //! ```
 
-use anyhow::Result;
-use corti_queue::Queue;
+use corti_queue::{Queue, Result};
 
 fn main() -> Result<()> {
     let queue = Queue::open()?;

@@ -545,7 +545,7 @@ impl DecodeQualityTracker {
                 .iter()
                 .any(|other| other.id == epoch.id && other != epoch)
             {
-                let _ = capture.insert_epoch(*epoch);
+                capture.insert_epoch(*epoch).ok();
             }
         }
         self.settle(&capture).unwrap_or_else(|_| {

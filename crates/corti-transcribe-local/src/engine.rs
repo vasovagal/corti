@@ -11,7 +11,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use crate::error::{LocalError, Result};
 use corti_transcribe::decode::{DecodeErrorCategory, RegionStatus};
 use corti_transcribe::segment::{SpeakerTurn, Word};
 use sherpa_onnx::{
@@ -55,8 +55,10 @@ pub fn resample_to_16k(samples: &[f32], from_hz: i32) -> Result<Vec<f32>> {
     if from_hz == TARGET_RATE || samples.is_empty() {
         return Ok(samples.to_vec());
     }
-    let mut resampler = Resampler::new(from_hz)
-        .with_context(|| format!("creating resampler {from_hz} → {TARGET_RATE} Hz"))?;
+    let mut resampler = Resampler::new(from_hz).ok_or(LocalError::Resampler {
+        from_hz,
+        to_hz: TARGET_RATE,
+    })?;
     let mut output = resampler.push(samples);
     output.extend(resampler.finish());
     Ok(output)
@@ -94,8 +96,9 @@ pub fn build_recognizer(
         config.blank_penalty = b;
     }
     let started = std::time::Instant::now();
-    let rec = OfflineRecognizer::create(&config)
-        .context("failed to create the Parakeet recognizer (check model files)")?;
+    let rec = OfflineRecognizer::create(&config).ok_or(LocalError::Create(
+        "the Parakeet recognizer (check model files)",
+    ))?;
     tracing::info!(
         target: "corti::transcribe::local",
         model = "parakeet",
@@ -129,7 +132,7 @@ pub fn build_vad(m: &Models, threshold: f32, min_silence: f32) -> Result<VoiceAc
     // Include closure slack so an ordinary maximum-length region never triggers sherpa's growth warning.
     let started = std::time::Instant::now();
     let vad = VoiceActivityDetector::create(&config, vad_buffer_seconds(min_silence))
-        .context("failed to create the Silero VAD (check model file)")?;
+        .ok_or(LocalError::Create("the Silero VAD (check model file)"))?;
     tracing::info!(
         target: "corti::transcribe::local",
         model = "silero_vad",
@@ -177,8 +180,9 @@ pub fn build_diarizer(
         min_duration_off,
     };
     let started = std::time::Instant::now();
-    let diar = OfflineSpeakerDiarization::create(&config)
-        .context("failed to create speaker diarization (check segmentation/embedding models)")?;
+    let diar = OfflineSpeakerDiarization::create(&config).ok_or(LocalError::Create(
+        "speaker diarization (check segmentation/embedding models)",
+    ))?;
     tracing::info!(
         target: "corti::transcribe::local",
         model = "diarizer",

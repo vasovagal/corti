@@ -807,7 +807,7 @@ fn codec_errors_are_category_only_and_do_not_expose_authored_sentinel() {
         Err(error) => error,
         Ok(_) => panic!("malformed fixture unexpectedly accepted"),
     };
-    assert_eq!(format!("{error:?}"), "InvalidDocument");
+    assert_eq!(format!("{error:?}"), "Json(Data)");
     assert!(!format!("{error:?}").contains(SENTINEL));
     let mut bad = base(1, SENTINEL);
     bad.identity.model_hash = Some(SENTINEL.into());
@@ -826,6 +826,6 @@ fn codec_errors_are_category_only_and_do_not_expose_authored_sentinel() {
     let mut ledger = Ledger::new(DEFAULT_CAP).unwrap();
     ledger.append(base(1, SENTINEL)).unwrap();
     let error = ledger.write_json(FailingWriter).unwrap_err();
-    assert_eq!(format!("{error:?}"), "Io");
+    assert_eq!(format!("{error:?}"), "Io(Other)");
     assert!(!format!("{error:?}").contains(SENTINEL));
 }

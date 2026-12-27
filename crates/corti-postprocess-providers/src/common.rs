@@ -9,6 +9,7 @@ use corti_postprocess::{
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::cause::coded;
 use crate::transport::{
     Clock, CredentialError, HttpResponse, HttpTransport, RequestDelivery, TransportError,
     TransportErrorKind,
@@ -176,10 +177,10 @@ pub(crate) fn parse_output(
     match task {
         PromptTask::Rewrite => serde_json::from_str::<RewriteOutput>(text)
             .map(ProviderOutput::Rewrite)
-            .map_err(|_| ErrorCode::MalformedOutput.into()),
+            .map_err(|error| coded(&error, ErrorCode::MalformedOutput).into()),
         PromptTask::Question => serde_json::from_str::<QuestionOutput>(text)
             .map(|output| ProviderOutput::Question(QuestionTerminal { output }))
-            .map_err(|_| ErrorCode::MalformedOutput.into()),
+            .map_err(|error| coded(&error, ErrorCode::MalformedOutput).into()),
     }
 }
 
@@ -516,5 +517,5 @@ impl Timing {
 }
 
 pub(crate) fn json_bytes(value: &Value) -> Result<Vec<u8>, PostprocessError> {
-    serde_json::to_vec(value).map_err(|_| ErrorCode::Internal.into())
+    serde_json::to_vec(value).map_err(|error| coded(&error, ErrorCode::Internal).into())
 }

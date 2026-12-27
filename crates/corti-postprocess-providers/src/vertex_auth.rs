@@ -404,7 +404,10 @@ impl VertexCredentialResolver {
         let active = match self.state {
             VertexCredentialState::Resolving { attempt }
             | VertexCredentialState::Refreshing { attempt, .. } => attempt,
-            _ => return Err(VertexResolverError::StaleAttempt),
+            VertexCredentialState::Unarmed { .. }
+            | VertexCredentialState::Ready { .. }
+            | VertexCredentialState::Rejected { .. }
+            | VertexCredentialState::Error { .. } => return Err(VertexResolverError::StaleAttempt),
         };
         if active != attempt {
             return Err(VertexResolverError::StaleAttempt);

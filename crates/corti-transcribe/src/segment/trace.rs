@@ -136,7 +136,7 @@ impl PositionedEdits {
         }
         let extra = match &action {
             EditKind::Lexicon { rule_id } => rule_id.capacity(),
-            _ => 0,
+            EditKind::Filler | EditKind::Stutter | EditKind::Case | EditKind::Whitespace => 0,
         };
         if before.end > u32::MAX as usize || after.end > u32::MAX as usize || !self.room(extra) {
             self.unavailable(TraceGap::Capacity);
@@ -289,7 +289,7 @@ impl FillerTrace {
                     right..right,
                     match origin.state {
                         TokenState::Stutter => EditKind::Stutter,
-                        _ => EditKind::Filler,
+                        TokenState::Kept | TokenState::Filler => EditKind::Filler,
                     },
                 ),
             }

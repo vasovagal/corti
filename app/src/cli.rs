@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use chrono::{Local, NaiveDateTime, TimeZone};
-use corti_core::{JobStatus, OwningApp, RecordingMeta};
+use corti_core::{ErrorChain, JobStatus, OwningApp, RecordingMeta};
 use corti_queue::{Job, JobUpdate, Queue};
 use corti_vagus::Vagus;
 
@@ -591,7 +591,12 @@ fn run_redo(args: RedoArgs) -> Result<()> {
     // opens it gives us the authoritative recording metadata + the old note path, and lets us reflect the
     // new note back so `--list`/tray history point at it.
     let queue = Queue::open()
-        .map_err(|e| eprintln!("[corti] queue unavailable ({e:#}); resolving from disk only"))
+        .map_err(|e| {
+            eprintln!(
+                "[corti] queue unavailable ({e}); resolving from disk only",
+                e = ErrorChain(&e)
+            )
+        })
         .ok();
 
     let resolved = resolve_recording(&args.input, queue.as_ref())?;
@@ -747,8 +752,9 @@ fn run_redo(args: RedoArgs) -> Result<()> {
         )
     {
         eprintln!(
-            "[corti] note filed, but could not update the queue row for {} ({e:#})",
-            resolved.id
+            "[corti] note filed, but could not update the queue row for {} ({e})",
+            resolved.id,
+            e = ErrorChain(&e)
         );
     }
 

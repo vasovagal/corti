@@ -61,7 +61,12 @@ impl Sink {
     }
 }
 
-fn feed(normalizer: &mut CaptureRateNormalizer, pcm: &[f32], pattern: usize, sink: &mut Sink) {
+fn feed(
+    normalizer: &mut CaptureRateNormalizer,
+    pcm: &[f32],
+    pattern: usize,
+    sink: &mut Sink,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut begin = 0;
     let mut chunk = 0;
     while begin < pcm.len() {
@@ -71,14 +76,13 @@ fn feed(normalizer: &mut CaptureRateNormalizer, pcm: &[f32], pattern: usize, sin
             _ => IRREGULAR[chunk % IRREGULAR.len()],
         };
         let end = (begin + count * 2).min(pcm.len());
-        normalizer
-            .push(black_box(&pcm[begin..end]), |frame, unavailable| {
-                sink.frame(frame, unavailable)
-            })
-            .unwrap();
+        normalizer.push(black_box(&pcm[begin..end]), |frame, unavailable| {
+            sink.frame(frame, unavailable)
+        })?;
         begin = end;
         chunk += 1;
     }
+    Ok(())
 }
 
 fn measure(
@@ -88,10 +92,11 @@ fn measure(
     warm: bool,
     round: usize,
     order: usize,
-) -> (Value, u64) {
+) -> Result<(Value, u64), Box<dyn std::error::Error>> {
     let mut sink = Sink::default();
-    let mut prepared =
-        warm.then(|| CaptureRateNormalizer::new(case.source, case.retained, 2).unwrap());
+    let mut prepared = warm
+        .then(|| CaptureRateNormalizer::new(case.source, case.retained, 2))
+        .transpose()?;
     let prefix_frames = if warm { case.source as usize / 10 } else { 0 };
     if let Some(normalizer) = &mut prepared {
         feed(
@@ -99,19 +104,19 @@ fn measure(
             &pcm[pcm.len() - prefix_frames * 2..],
             1,
             &mut sink,
-        );
+        )?;
     }
     let before_frames = sink.frames;
     let pending_at_start = prepared
         .as_ref()
         .map_or(0, CaptureRateNormalizer::pending_frames);
     let start = Instant::now();
-    let mut normalizer = prepared
-        .unwrap_or_else(|| CaptureRateNormalizer::new(case.source, case.retained, 2).unwrap());
-    feed(&mut normalizer, pcm, pattern, &mut sink);
-    normalizer
-        .finish(|frame, unavailable| sink.frame(frame, unavailable))
-        .unwrap();
+    let mut normalizer = match prepared {
+        Some(normalizer) => normalizer,
+        None => CaptureRateNormalizer::new(case.source, case.retained, 2)?,
+    };
+    feed(&mut normalizer, pcm, pattern, &mut sink)?;
+    normalizer.finish(|frame, unavailable| sink.frame(frame, unavailable))?;
     let source_frames = normalizer.source_frames();
     let retained_frames = normalizer.retained_frames();
     let remainder = normalizer.fractional_remainder();
@@ -129,7 +134,7 @@ fn measure(
     assert_eq!(sink.frames, expected);
     let frames = sink.frames - before_frames;
     let duration = case.frames as f64 / f64::from(case.source);
-    (
+    Ok((
         json!({
             "schema_version":1,"type":"throughput","source_hz":case.source,"retained_hz":case.retained,
             "channels":2,"source_frames_timed":case.frames,"duration_seconds":duration,
@@ -143,7 +148,7 @@ fn measure(
             "lookahead_source_frames":radius
         }),
         sink.checksum,
-    )
+    ))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -188,7 +193,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     );
     for (case, pcm) in cases.iter().zip(&corpora) {
-        black_box(measure(*case, pcm, 2, true, usize::MAX, 0));
+        black_box(measure(*case, pcm, 2, true, usize::MAX, 0)?);
     }
     let combinations: Vec<_> = (0..cases.len())
         .flat_map(|case| {
@@ -207,7 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let (case, pattern, warm) = combinations[index];
             let (receipt, checksum) =
-                measure(cases[case], &corpora[case], pattern, warm, round, order);
+                measure(cases[case], &corpora[case], pattern, warm, round, order)?;
             let expected = checksums[case][usize::from(warm)].get_or_insert(checksum);
             assert_eq!(
                 *expected, checksum,

@@ -73,7 +73,10 @@ pub struct AecConfig {
 }
 
 impl Default for AecConfig {
-    #[allow(deprecated)] // `passes` is deprecated but still a field; set it to keep the struct literal valid.
+    #[expect(
+        deprecated,
+        reason = "a struct literal has to set the deprecated `passes` field"
+    )]
     fn default() -> Self {
         Self {
             filter_len: 8192, // benchmark-tuned (was 4096); see field doc + design/06-benchmark-harness.md

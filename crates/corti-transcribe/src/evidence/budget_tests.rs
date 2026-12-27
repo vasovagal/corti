@@ -270,7 +270,7 @@ fn owned_budget_is_exact_across_growth_and_reserves_final_quality() {
     oversized.epochs.reserve_exact(8192);
     assert_eq!(
         ledger.set_final_quality(oversized),
-        Err(Error::InvalidQuality)
+        Err(Error::QualityTooLarge)
     );
     assert_eq!(ledger.final_quality(), Some(&full_quality()));
     let encoded = bytes(&ledger);

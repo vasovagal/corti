@@ -7,10 +7,13 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 corti-core = { workspace = true }
 corti-transcribe = { workspace = true }
-anyhow = { workspace = true }
+thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Structured logging (issue #76): S3 upload size/key/time + job submit/poll/fetch/cleanup milestones.

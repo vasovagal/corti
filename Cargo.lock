@@ -1487,6 +1487,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -1522,11 +1523,11 @@ dependencies = [
 name = "corti-jobs"
 version = "0.19.0"
 dependencies = [
- "anyhow",
  "chrono",
  "corti-core",
  "rusqlite",
  "serde_json",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -1580,7 +1581,6 @@ dependencies = [
 name = "corti-queue"
 version = "0.19.0"
 dependencies = [
- "anyhow",
  "chrono",
  "corti-core",
  "corti-jobs",
@@ -1588,6 +1588,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -1614,18 +1615,17 @@ dependencies = [
 name = "corti-transcribe"
 version = "0.19.0"
 dependencies = [
- "anyhow",
  "corti-aec",
  "corti-core",
  "serde",
  "serde_json",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "corti-transcribe-aws"
 version = "0.19.0"
 dependencies = [
- "anyhow",
  "aws-config",
  "aws-sdk-s3",
  "aws-sdk-transcribe",
@@ -1635,6 +1635,7 @@ dependencies = [
  "hound",
  "serde",
  "serde_json",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
 ]
@@ -1643,7 +1644,6 @@ dependencies = [
 name = "corti-transcribe-local"
 version = "0.19.0"
 dependencies = [
- "anyhow",
  "chrono",
  "corti-core",
  "corti-transcribe",
@@ -1651,6 +1651,7 @@ dependencies = [
  "futures-core",
  "hound",
  "sherpa-onnx",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "transcribe-cpp",
@@ -1660,12 +1661,12 @@ dependencies = [
 name = "corti-vagus"
 version = "0.19.0"
 dependencies = [
- "anyhow",
  "chrono",
  "corti-core",
  "corti-postprocess",
  "serde",
  "serde_json",
+ "thiserror 2.0.24",
 ]
 
 [[package]]

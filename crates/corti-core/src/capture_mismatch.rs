@@ -130,6 +130,10 @@ impl MicTapMismatches {
         capture.record_omitted_epochs(self.omitted_epochs);
         for &(epoch, consistent) in &self.epochs {
             if consistent {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "settle below counts an epoch the record refused as processing loss"
+                )]
                 let _ = capture.insert_epoch(epoch);
             }
         }

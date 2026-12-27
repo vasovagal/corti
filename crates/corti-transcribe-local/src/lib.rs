@@ -18,7 +18,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
 use corti_core::{
     DiarizedTranscript, QualityClass, QualityRecord, QualityResolution, QualityStage, QualityTrack,
     RecordingMeta, Speaker, insert_retained_processing_loss,
@@ -32,6 +31,7 @@ use corti_transcribe::{Transcriber, TranscriptionOutcome};
 mod asr;
 mod audio;
 mod engine;
+mod error;
 #[cfg(feature = "ggml")]
 pub mod ggml;
 mod input_clock;
@@ -41,6 +41,9 @@ mod resample;
 
 pub use asr::Asr;
 pub use corti_transcribe::segment::Word;
+#[cfg(feature = "ggml")]
+pub use error::GgmlError;
+pub use error::{LocalError, Result};
 #[doc(hidden)]
 pub use live::{
     BoundaryCapacity, BoundaryError, BoundaryInput, BoundaryKind, BoundaryLimits, BoundaryProgress,
@@ -158,15 +161,13 @@ impl LocalTranscriber {
 
     #[cfg(feature = "ggml")]
     fn validate_ggml_model(&self, model_dir: &Path) -> Result<()> {
-        ggml::resolve_gguf(self.cfg.ggml_model.clone(), model_dir).map(|_| ())
+        ggml::resolve_gguf(self.cfg.ggml_model.clone(), model_dir)?;
+        Ok(())
     }
 
     #[cfg(not(feature = "ggml"))]
     fn validate_ggml_model(&self, _model_dir: &Path) -> Result<()> {
-        anyhow::bail!(
-            "ASR engine `ggml` is not compiled into this build — rebuild with the `ggml` feature of \
-             corti-transcribe-local (ADR 0011)"
-        )
+        Err(LocalError::GgmlNotCompiled)
     }
 
     /// Load the models + recognizer once and return a [`LiveEngine`] for driving chunked/live transcription
@@ -230,17 +231,18 @@ impl LocalTranscriber {
 
     #[cfg(not(feature = "ggml"))]
     fn build_ggml_asr(&self, _model_dir: &Path) -> Result<Asr> {
-        anyhow::bail!(
-            "ASR engine `ggml` is not compiled into this build — rebuild with the `ggml` feature of \
-             corti-transcribe-local (ADR 0011)"
-        )
+        Err(LocalError::GgmlNotCompiled)
     }
 }
 
 impl Transcriber for LocalTranscriber {
+    type Error = LocalError;
+
     fn transcribe(&self, audio: &Path, meta: &RecordingMeta) -> Result<DiarizedTranscript> {
         let outcome = self.transcribe_with_quality(audio, meta, &QualityRecord::default())?;
-        anyhow::ensure!(outcome.decode_complete, "local transcription incomplete");
+        if !outcome.decode_complete {
+            return Err(LocalError::Incomplete);
+        }
         Ok(outcome.transcript)
     }
 
@@ -284,7 +286,7 @@ impl Transcriber for LocalTranscriber {
                     let vad =
                         engine::build_vad(&m, self.cfg.vad_threshold, self.cfg.vad_min_silence)?;
                     let (words, report, complete) = engine::transcribe_resampled_channel(
-                        rec.clone(),
+                        Arc::clone(&rec),
                         vad,
                         &mic,
                         track.mic.len(),
@@ -322,7 +324,7 @@ impl Transcriber for LocalTranscriber {
             if let Some(them) = them {
                 let vad = engine::build_vad(&m, self.cfg.vad_threshold, self.cfg.vad_min_silence)?;
                 let (words, report, complete) = engine::transcribe_resampled_channel(
-                    rec.clone(),
+                    Arc::clone(&rec),
                     vad,
                     &them,
                     track.them.len(),
@@ -603,7 +605,7 @@ mod tests {
         });
         assert!(sherpa.validate_models().is_err());
 
-        let _ = std::fs::remove_dir_all(dir);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

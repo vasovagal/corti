@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::cause::coded;
 use crate::{
     common::{
         DISCARD_EVENT_SINK, DirectAdapterOptions, MAX_CATALOG_BODY_BYTES, ProviderCacheKeySource,
@@ -79,11 +80,11 @@ impl OpenAiResponsesAdapter {
         let deadline =
             corti_postprocess::MonotonicDeadline(now.saturating_add(CATALOG_TIMEOUT_MICROS));
         let wire = HttpRequest::new(HttpMethod::Get, parse_url(OPENAI_MODELS_URL)?)
-            .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+            .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
             .with_public_header("accept", "application/json")
-            .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+            .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
             .with_api_key_header("authorization", key, "Bearer ")
-            .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+            .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
             .with_timeout(request_timeout(deadline, now)?);
         let cancel = CancellationToken::new();
         let mut exchange = send_with_retry(
@@ -109,8 +110,8 @@ impl OpenAiResponsesAdapter {
             deadline,
             &*self.clock,
         )?;
-        let listing: OpenAiModelList =
-            serde_json::from_slice(&bytes).map_err(|_| ErrorCode::MalformedOutput)?;
+        let listing: OpenAiModelList = serde_json::from_slice(&bytes)
+            .map_err(|error| coded(&error, ErrorCode::MalformedOutput))?;
         if listing.object != "list" {
             return Err(ErrorCode::MalformedOutput.into());
         }
@@ -128,7 +129,8 @@ impl OpenAiResponsesAdapter {
                 provider: KnownTransport::OpenAiDirect.descriptor().provider,
                 transport: KnownTransport::OpenAiDirect.descriptor().transport,
                 support_tier: SupportTier::Documented,
-                exact_model_id: ModelId::new(model.id).map_err(|_| ErrorCode::MalformedOutput)?,
+                exact_model_id: ModelId::new(model.id)
+                    .map_err(|error| coded(&error, ErrorCode::MalformedOutput))?,
                 account_scoped_available: true,
                 region: None,
                 max_context_tokens: OPENAI_LUNA_MAX_CONTEXT_TOKENS,
@@ -176,7 +178,9 @@ impl OpenAiResponsesAdapter {
                             .as_mut()
                             .ok_or_else(|| ExecFailure::new(ErrorCode::Cache, false))?
                             .key_for(request)
-                            .map_err(|_| ExecFailure::new(ErrorCode::Cache, false))
+                            .map_err(|error| {
+                                ExecFailure::new(coded(&error, ErrorCode::Cache), false)
+                            })
                     },
                     Ok,
                 )?)
@@ -203,13 +207,13 @@ impl OpenAiResponsesAdapter {
             HttpMethod::Post,
             parse_url(OPENAI_RESPONSES_URL).map_err(ExecFailure::from_error)?,
         )
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_public_header("accept", "text/event-stream")
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_public_header("content-type", "application/json")
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_api_key_header("authorization", key, "Bearer ")
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_json_body(body)
         .with_timeout(request_timeout(request.deadline, now).map_err(ExecFailure::from_error)?);
 
@@ -522,7 +526,7 @@ impl OpenAiStreamState {
             return Ok(());
         }
         let envelope: OpenAiEnvelope = serde_json::from_str(&event.data)
-            .map_err(|_| ExecFailure::new(ErrorCode::MalformedOutput, true))?;
+            .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true))?;
         if event
             .event
             .as_deref()
@@ -535,8 +539,10 @@ impl OpenAiStreamState {
         }
         match envelope.kind.as_str() {
             "response.output_text.delta" => {
-                let payload: OpenAiTextDelta = serde_json::from_str(&event.data)
-                    .map_err(|_| ExecFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: OpenAiTextDelta =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 self.text
                     .push(&payload.delta, request, sink, clock)
                     .map_err(|error| ExecFailure::new(error.code, true))?;
@@ -545,16 +551,20 @@ impl OpenAiStreamState {
                 if self.done_text_seen {
                     return Err(ExecFailure::new(ErrorCode::MalformedOutput, true));
                 }
-                let payload: OpenAiTextDone = serde_json::from_str(&event.data)
-                    .map_err(|_| ExecFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: OpenAiTextDone =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 self.text
                     .verify_done_text(&payload.text)
                     .map_err(|error| ExecFailure::new(error.code, true))?;
                 self.done_text_seen = true;
             }
             "response.completed" => {
-                let payload: OpenAiCompleted = serde_json::from_str(&event.data)
-                    .map_err(|_| ExecFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: OpenAiCompleted =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if !crate::common::served_model_matches(
                     &payload.response.model,
                     request.model.as_str(),
@@ -579,7 +589,7 @@ impl OpenAiStreamState {
             }
             "response.failed" | "response.incomplete" | "error" => {
                 let payload: OpenAiFailure = serde_json::from_str(&event.data)
-                    .map_err(|_| ExecFailure::new(ErrorCode::Provider, true))?;
+                    .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Provider), true))?;
                 let nested_code = payload
                     .response
                     .as_ref()
@@ -628,7 +638,7 @@ fn normalize_openai_usage(usage: OpenAiUsage) -> Result<NormalizedUsage, ErrorCo
         reasoning_tokens: usage.output_tokens_details.reasoning_tokens,
         usage_complete: complete,
     })
-    .map_err(|_| ErrorCode::MalformedOutput)
+    .map_err(|error| coded(&error, ErrorCode::MalformedOutput))
 }
 
 fn openai_error_code(code: Option<&str>) -> ErrorCode {
@@ -766,5 +776,5 @@ struct OpenAiOutputTokenDetails {
 }
 
 fn parse_url(value: &str) -> Result<Url, PostprocessError> {
-    Url::parse(value).map_err(|_| ErrorCode::Internal.into())
+    Url::parse(value).map_err(|error| coded(&error, ErrorCode::Internal).into())
 }

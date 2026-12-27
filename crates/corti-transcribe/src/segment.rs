@@ -639,7 +639,10 @@ impl CleanupDecisions {
     }
 
     // Borrow first and check the cap before cloning any content.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "every field of a decision is borrowed so the cap is checked before cloning"
+    )]
     fn record(
         &mut self,
         stage: CleanupStage,
@@ -1596,11 +1599,9 @@ fn drop_echoes(
         }
     }
 
-    let mut kept_flags = kept.iter();
-    preserve_raw.retain(|_| *kept_flags.next().unwrap());
-    let mut kept = kept.into_iter();
+    retain_kept(preserve_raw, &kept);
     let mut out = segments;
-    out.retain(|_| kept.next().unwrap_or(true));
+    retain_kept(&mut out, &kept);
     out
 }
 
@@ -1620,6 +1621,11 @@ fn is_mostly_echo(evidence: Option<SpanEvidence>, cfg: &CleanupConfig) -> bool {
     }
     let excess = e.mic_db - e.echo_estimate_db;
     excess.is_finite() && excess <= cfg.echo_audio_margin_db
+}
+
+fn retain_kept<T>(items: &mut Vec<T>, kept: &[bool]) {
+    let mut kept = kept.iter().copied();
+    items.retain(|_| kept.next().unwrap_or(true));
 }
 
 /// Join consecutive same-speaker segments separated by at most `merge_gap_seconds` **when the other channel
@@ -1644,12 +1650,11 @@ fn merge_fragments(
         .map(|s| s.start)
         .collect();
 
-    let mut out: Vec<TranscriptSegment> = Vec::with_capacity(segments.len());
-    let mut merged_protection: Vec<bool> = Vec::with_capacity(segments.len());
+    let mut out: Vec<(TranscriptSegment, bool)> = Vec::with_capacity(segments.len());
     let mut group_start = 0;
     for (i, b) in segments.iter().enumerate() {
         let mergeable = match out.last() {
-            Some(a) => {
+            Some((a, _)) => {
                 let interrupted = if is_me(b) { &them_starts } else { &me_starts };
                 a.speaker == b.speaker
                     && b.start - a.end <= cfg.merge_gap_seconds
@@ -1660,33 +1665,31 @@ fn merge_fragments(
             None => false,
         };
         match out.last_mut() {
-            Some(a) if mergeable => {
+            Some((a, protected)) if mergeable => {
                 a.text = format!("{} {}", a.text.trim_end(), b.text.trim_start());
                 a.end = b.end;
                 stats.merged += 1;
-                *merged_protection.last_mut().unwrap() |= preserve_raw[i];
+                *protected |= preserve_raw[i];
             }
-            _ => {
-                if i - group_start > 1 {
-                    record_merge(&segments, group_start, i, out.last().unwrap(), decisions);
+            finished => {
+                if i - group_start > 1
+                    && let Some((merged, _)) = finished
+                {
+                    record_merge(&segments, group_start, i, merged, decisions);
                 }
                 group_start = i;
-                out.push(b.clone());
-                merged_protection.push(preserve_raw[i]);
+                out.push((b.clone(), preserve_raw[i]));
             }
         }
     }
-    if segments.len() - group_start > 1 {
-        record_merge(
-            &segments,
-            group_start,
-            segments.len(),
-            out.last().unwrap(),
-            decisions,
-        );
+    if segments.len() - group_start > 1
+        && let Some((merged, _)) = out.last()
+    {
+        record_merge(&segments, group_start, segments.len(), merged, decisions);
     }
-    *preserve_raw = merged_protection;
-    out
+    let (merged, protection) = out.into_iter().unzip();
+    *preserve_raw = protection;
+    merged
 }
 
 fn record_merge(
@@ -1764,11 +1767,9 @@ fn drop_backchannel_turns(
         );
     }
 
-    let mut kept_flags = kept.iter();
-    preserve_raw.retain(|_| *kept_flags.next().unwrap());
-    let mut kept = kept.into_iter();
+    retain_kept(preserve_raw, &kept);
     let mut out = segments;
-    out.retain(|_| kept.next().unwrap_or(true));
+    retain_kept(&mut out, &kept);
     out
 }
 

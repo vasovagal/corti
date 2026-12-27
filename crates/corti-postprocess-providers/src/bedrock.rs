@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
+use crate::cause::coded;
 use crate::{
     common::{
         DISCARD_EVENT_SINK, DirectAdapterOptions, MAX_CATALOG_BODY_BYTES, SendFailure,
@@ -105,7 +106,7 @@ impl BedrockConverseAdapter {
                 transport: descriptor.transport.clone(),
                 support_tier: SupportTier::Documented,
                 exact_model_id: ModelId::new(summary.model_id)
-                    .map_err(|_| ErrorCode::MalformedOutput)?,
+                    .map_err(|error| coded(&error, ErrorCode::MalformedOutput))?,
                 account_scoped_available: true,
                 region: Some(region.clone()),
                 max_context_tokens: BEDROCK_CONSERVATIVE_MAX_CONTEXT_TOKENS,
@@ -133,7 +134,7 @@ impl BedrockConverseAdapter {
                 transport: descriptor.transport.clone(),
                 support_tier: SupportTier::Documented,
                 exact_model_id: ModelId::new(profile.inference_profile_id)
-                    .map_err(|_| ErrorCode::MalformedOutput)?,
+                    .map_err(|error| coded(&error, ErrorCode::MalformedOutput))?,
                 account_scoped_available: true,
                 region: Some(region.clone()),
                 max_context_tokens: BEDROCK_CONSERVATIVE_MAX_CONTEXT_TOKENS,
@@ -204,9 +205,9 @@ impl BedrockConverseAdapter {
         let now = self.clock.monotonic_micros();
         let deadline = MonotonicDeadline(now.saturating_add(CATALOG_TIMEOUT_MICROS));
         let wire = HttpRequest::new(HttpMethod::Get, url)
-            .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+            .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
             .with_public_header("accept", "application/json")
-            .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+            .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
             .with_timeout(request_timeout(deadline, now)?);
         let wire = self.sign(wire, region).map_err(PostprocessError::from)?;
         let mut exchange = send_with_retry(
@@ -235,7 +236,8 @@ impl BedrockConverseAdapter {
             deadline,
             &*self.clock,
         )?;
-        serde_json::from_slice(&bytes).map_err(|_| ErrorCode::MalformedOutput.into())
+        serde_json::from_slice(&bytes)
+            .map_err(|error| coded(&error, ErrorCode::MalformedOutput).into())
     }
 
     fn sign(&mut self, request: HttpRequest, region: &str) -> Result<HttpRequest, ErrorCode> {
@@ -290,11 +292,11 @@ impl BedrockConverseAdapter {
             converse_stream_url(&region, request.model.as_str())
                 .map_err(ExecFailure::from_error)?,
         )
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_public_header("accept", BEDROCK_EVENT_STREAM_CONTENT_TYPE)
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_public_header("content-type", "application/json")
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_json_body(body)
         .with_timeout(request_timeout(request.deadline, now).map_err(ExecFailure::from_error)?);
         let wire = self
@@ -518,7 +520,7 @@ fn control_plane_url(region: &str, path: &str) -> Result<Url, PostprocessError> 
         return Err(ErrorCode::Internal.into());
     }
     Url::parse(&format!("https://bedrock.{region}.amazonaws.com{path}"))
-        .map_err(|_| ErrorCode::Internal.into())
+        .map_err(|error| coded(&error, ErrorCode::Internal).into())
 }
 
 fn converse_stream_url(region: &str, model: &str) -> Result<Url, PostprocessError> {
@@ -531,7 +533,7 @@ fn converse_stream_url(region: &str, model: &str) -> Result<Url, PostprocessErro
         "https://bedrock-runtime.{region}.amazonaws.com/model/{}/converse-stream",
         uri_encode(model)
     ))
-    .map_err(|_| ErrorCode::Internal.into())
+    .map_err(|error| coded(&error, ErrorCode::Internal).into())
 }
 
 fn validate_bedrock_request(
@@ -669,7 +671,9 @@ impl BedrockStreamState {
                     return Err(malformed());
                 }
                 let payload: BlockStart =
-                    serde_json::from_slice(message.payload()).map_err(|_| malformed())?;
+                    serde_json::from_slice(message.payload()).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 let tool = payload.start.tool_use.ok_or_else(malformed)?;
                 if tool.name != output_schema_name(request.prompt.task()) {
                     return Err(malformed());
@@ -679,7 +683,9 @@ impl BedrockStreamState {
             }
             "contentBlockDelta" => {
                 let payload: BlockDelta =
-                    serde_json::from_slice(message.payload()).map_err(|_| malformed())?;
+                    serde_json::from_slice(message.payload()).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if self.open_tool_index != Some(payload.content_block_index) {
                     return Err(malformed());
                 }
@@ -694,7 +700,9 @@ impl BedrockStreamState {
             }
             "contentBlockStop" => {
                 let payload: BlockStop =
-                    serde_json::from_slice(message.payload()).map_err(|_| malformed())?;
+                    serde_json::from_slice(message.payload()).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if self.open_tool_index != Some(payload.content_block_index) {
                     return Err(malformed());
                 }
@@ -705,7 +713,9 @@ impl BedrockStreamState {
                     return Err(malformed());
                 }
                 let payload: MessageStop =
-                    serde_json::from_slice(message.payload()).map_err(|_| malformed())?;
+                    serde_json::from_slice(message.payload()).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 match payload.stop_reason.as_str() {
                     "tool_use" | "end_turn" => {}
                     "max_tokens" => return Err(malformed()),
@@ -720,7 +730,9 @@ impl BedrockStreamState {
                     return Err(malformed());
                 }
                 let payload: MetadataEvent =
-                    serde_json::from_slice(message.payload()).map_err(|_| malformed())?;
+                    serde_json::from_slice(message.payload()).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 self.terminal_usage = Some(
                     payload
                         .usage
@@ -945,6 +957,6 @@ impl BedrockUsage {
             reasoning_tokens: None,
             usage_complete: self.input_tokens.is_some() && self.output_tokens.is_some(),
         })
-        .map_err(|_| ErrorCode::MalformedOutput)
+        .map_err(|error| coded(&error, ErrorCode::MalformedOutput))
     }
 }

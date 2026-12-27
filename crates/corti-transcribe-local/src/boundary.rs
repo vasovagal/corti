@@ -1,7 +1,10 @@
 //! Isolated #155 ownership prototype. Opt-in only; not a production capacity/accuracy certificate.
 
 use super::*;
+use crate::input_clock::MappingError;
 use corti_transcribe::boundary::SourceInterval;
+use std::collections::TryReserveError;
+use std::num::TryFromIntError;
 
 const ACCEPTED_GUARD: u64 = 5727;
 /// A reset VAD needs context before it reports speech; replay this much already-owned audio before a
@@ -91,7 +94,7 @@ impl BoundaryResamplerBounds {
         let owned = u64::try_from(
             (u128::from(max_owned_source_frames) * 16_000).div_ceil(u128::from(self.source_rate)),
         )
-        .map_err(|_| BoundaryError::EpochLimit)?;
+        .map_err(|TryFromIntError { .. }| BoundaryError::EpochLimit)?;
         // Arming does not move the ordinary due/deadline: reserve one entire owned window Q,
         // settlement S and the maximum next admission K. After replay (<=S+C, C the replay
         // context), an epoch of Q+2S+K+C+1 can always leave this threshold before a later arm.
@@ -147,7 +150,7 @@ impl BoundaryResamplerBounds {
             .and_then(|n| n.checked_mul(16_000))
             .ok_or(BoundaryError::RetentionLimit)?;
         u64::try_from(count.div_ceil(u128::from(self.source_rate)))
-            .map_err(|_| BoundaryError::RetentionLimit)
+            .map_err(|TryFromIntError { .. }| BoundaryError::RetentionLimit)
     }
 
     pub fn max_finish_output(self) -> u64 {
@@ -162,7 +165,8 @@ pub struct BoundaryLimits {
     pub max_source_push: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("live boundary could not be completed")]
 pub enum BoundaryError {
     NotEnabled,
     InvalidTransition,
@@ -177,13 +181,13 @@ pub enum BoundaryError {
     UnprovenEofSuffix,
 }
 
-impl std::fmt::Display for BoundaryError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("live boundary could not be completed")
+impl From<MappingError> for BoundaryError {
+    fn from(error: MappingError) -> Self {
+        match error {
+            MappingError::EvictedHistory | MappingError::Invalid => Self::MappingUnavailable,
+        }
     }
 }
-
-impl std::error::Error for BoundaryError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoundaryKind {
@@ -270,11 +274,7 @@ impl BoundaryState {
                 .mapped_input_end()
                 .is_some_and(|end| fence.token.source_frame <= end)
         {
-            fence.canonical = Some(
-                clock
-                    .canonical_fence(fence.token.source_frame)
-                    .map_err(|_| BoundaryError::MappingUnavailable)?,
-            );
+            fence.canonical = Some(clock.canonical_fence(fence.token.source_frame)?);
         }
         Ok(fence.canonical.map_or(end, |cut| end.min(cut)))
     }
@@ -308,7 +308,7 @@ impl LiveTranscriber {
         let mut retained = Vec::new();
         retained
             .try_reserve_exact(limits.max_retained_samples)
-            .map_err(|_| BoundaryError::RetentionLimit)?;
+            .map_err(|TryReserveError { .. }| BoundaryError::RetentionLimit)?;
         self.boundary = Some(BoundaryState {
             limits,
             failed: None,
@@ -401,11 +401,7 @@ impl LiveTranscriber {
         let canonical = if fresh_empty {
             Some(0)
         } else if source_frame <= self.input_clock.frames {
-            Some(
-                self.input_clock
-                    .canonical_fence(source_frame)
-                    .map_err(|_| BoundaryError::MappingUnavailable)?,
-            )
+            Some(self.input_clock.canonical_fence(source_frame)?)
         } else {
             None
         };
@@ -452,10 +448,14 @@ impl LiveTranscriber {
         if input == BoundaryInput::SourceEnded && !state.input_ended {
             self.flush_resampler_tail();
             self.accept_boundary_remainder();
-            self.boundary.as_mut().unwrap().input_ended = true;
+            if let Some(state) = self.boundary.as_mut() {
+                state.input_ended = true;
+            }
             self.finished = true;
         }
-        let state = self.boundary.as_mut().unwrap();
+        let Some(state) = self.boundary.as_mut() else {
+            return BoundaryProgress::TerminalUnsettled(BoundaryError::NotEnabled);
+        };
         if let Some(error) = state.failed {
             return BoundaryProgress::TerminalUnsettled(error);
         }
@@ -471,11 +471,10 @@ impl LiveTranscriber {
             {
                 match self.input_clock.canonical_fence(fence.token.source_frame) {
                     Ok(cut) => fence.canonical = Some(cut),
-                    Err(_) => {
-                        state.failed = Some(BoundaryError::MappingUnavailable);
-                        return BoundaryProgress::TerminalUnsettled(
-                            BoundaryError::MappingUnavailable,
-                        );
+                    Err(error) => {
+                        let error = BoundaryError::from(error);
+                        state.failed = Some(error);
+                        return BoundaryProgress::TerminalUnsettled(error);
                     }
                 }
             }
@@ -492,11 +491,16 @@ impl LiveTranscriber {
             }
             self.vad.flush();
             self.drain_regions();
-            let state = self.boundary.as_mut().unwrap();
-            if let Some(error) = state.failed {
+            if let Some(error) = self.boundary_failure() {
                 return BoundaryProgress::TerminalUnsettled(error);
             }
-            let fence = state.fence.as_mut().unwrap();
+            let Some(fence) = self
+                .boundary
+                .as_mut()
+                .and_then(|state| state.fence.as_mut())
+            else {
+                return BoundaryProgress::TerminalUnsettled(BoundaryError::InvalidTransition);
+            };
             fence.settled = true;
             return BoundaryProgress::OldSettled(fence.token);
         }
@@ -505,7 +509,7 @@ impl LiveTranscriber {
                 state.terminal_flushed = true;
                 self.finalize_terminal_vad();
             }
-            match self.boundary.as_ref().unwrap().failed {
+            match self.boundary_failure() {
                 Some(error) => BoundaryProgress::TerminalUnsettled(error),
                 None => BoundaryProgress::Ended,
             }
@@ -557,9 +561,9 @@ impl LiveTranscriber {
             owned_start
         };
         let remove = usize::try_from(replay_start - state.retained_start)
-            .map_err(|_| BoundaryError::RetentionLimit)?;
+            .map_err(|TryFromIntError { .. }| BoundaryError::RetentionLimit)?;
         let accepted_len = usize::try_from(state.accepted_end - replay_start)
-            .map_err(|_| BoundaryError::RetentionLimit)?;
+            .map_err(|TryFromIntError { .. }| BoundaryError::RetentionLimit)?;
         if remove
             .checked_add(accepted_len)
             .is_none_or(|end| end > state.retained.len())
@@ -570,7 +574,7 @@ impl LiveTranscriber {
         if reset {
             replay
                 .try_reserve_exact(accepted_len)
-                .map_err(|_| BoundaryError::RetentionLimit)?;
+                .map_err(|TryReserveError { .. }| BoundaryError::RetentionLimit)?;
             replay.extend_from_slice(&state.retained[remove..remove + accepted_len]);
             if replay.len() as u64 > state.limits.max_epoch_samples {
                 return Err(BoundaryError::EpochLimit);
@@ -584,14 +588,14 @@ impl LiveTranscriber {
             self.vad.reset();
             self.terminal.reset_epoch();
             self.vad_base_samples = replay_start;
-            let state = self.boundary.as_mut().unwrap();
+            let state = self.boundary.as_mut().ok_or(BoundaryError::NotEnabled)?;
             state.replay_context_end = state.last_attempt_end;
             state.native_accepted = 0;
             state.accepted_end = replay_start;
             for chunk in replay.chunks(VAD_WINDOW) {
                 self.accept_boundary_pcm(chunk);
                 self.drain_regions();
-                if let Some(error) = self.boundary.as_ref().unwrap().failed {
+                if let Some(error) = self.boundary_failure() {
                     return Err(error);
                 }
             }
@@ -599,15 +603,26 @@ impl LiveTranscriber {
         Ok(())
     }
 
+    fn boundary_failure(&self) -> Option<BoundaryError> {
+        match &self.boundary {
+            Some(state) => state.failed,
+            None => Some(BoundaryError::NotEnabled),
+        }
+    }
+
     fn fail_boundary(&mut self, error: BoundaryError) {
-        self.boundary.as_mut().unwrap().failed = Some(error);
+        if let Some(state) = self.boundary.as_mut() {
+            state.failed = Some(error);
+        }
         self.report.omit_failure();
         self.decode_complete = false;
     }
 
     pub(super) fn feed_boundary_16k(&mut self, pcm: &[f32]) {
         let position = self.output_position();
-        let state = self.boundary.as_mut().unwrap();
+        let Some(state) = self.boundary.as_mut() else {
+            return;
+        };
         if state.failed.is_some() {
             return;
         }
@@ -636,14 +651,16 @@ impl LiveTranscriber {
         for window in windows.chunks(VAD_WINDOW) {
             self.accept_boundary_pcm(window);
             self.drain_regions();
-            if self.boundary.as_ref().unwrap().failed.is_some() {
+            if self.boundary_failure().is_some() {
                 return;
             }
         }
     }
 
     fn accept_boundary_pcm(&mut self, pcm: &[f32]) {
-        let state = self.boundary.as_mut().unwrap();
+        let Some(state) = self.boundary.as_mut() else {
+            return;
+        };
         if let Err(error) = state.check_accept(pcm.len()) {
             self.fail_boundary(error);
             return;
@@ -658,7 +675,7 @@ impl LiveTranscriber {
     }
 
     pub(super) fn accept_boundary_remainder(&mut self) {
-        if self.boundary.as_ref().unwrap().failed.is_some() {
+        if self.boundary_failure().is_some() {
             return;
         }
         let remainder = self.win.take_remainder();

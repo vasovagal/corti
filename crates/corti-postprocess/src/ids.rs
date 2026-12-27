@@ -146,6 +146,18 @@ string_id!(
 #[serde(transparent)]
 pub struct ProcessEpoch(pub u64);
 
+impl ProviderId {
+    pub(crate) fn known(value: &'static str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl TransportId {
+    pub(crate) fn known(value: &'static str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

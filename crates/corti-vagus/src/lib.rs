@@ -23,12 +23,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, bail};
 use corti_core::{DiarizedTranscript, RecordingMeta};
 
+mod error;
 pub mod note;
 pub mod provenance;
 
+pub use error::{NoteError, Result, VagusError};
 use provenance::TranscriptProvenance;
 
 /// Version-skew-safe metadata channel accepted by current `vagus add-note` (ADR 0014 / Vagus ADR 0027).
@@ -67,10 +68,7 @@ impl Vagus {
         if let Some(bin) = env_bin {
             return match Self::try_candidate(bin.clone())? {
                 Some(v) => Ok(v),
-                None => bail!(
-                    "$VAGUS_BIN is set to `{}` but nothing runnable is there — fix or unset it.",
-                    bin.display()
-                ),
+                None => Err(VagusError::OverrideMissing(bin)),
             };
         }
         for cand in candidates {
@@ -78,10 +76,9 @@ impl Vagus {
                 return Ok(v);
             }
         }
-        bail!(
-            "`vagus` not found ({}). Install it (`brew install vagus`) or set $VAGUS_BIN — the app doesn't see your shell PATH.",
-            looked_in(candidates)
-        )
+        Err(VagusError::NotFound {
+            looked_in: looked_in(candidates),
+        })
     }
 
     /// Probe one candidate by running `--version`.
@@ -96,14 +93,13 @@ impl Vagus {
     fn try_candidate(bin: PathBuf) -> Result<Option<Self>> {
         match Command::new(&bin).arg("--version").output() {
             Ok(out) if out.status.success() => Ok(Some(Self { bin })),
-            Ok(out) => bail!(
-                "`{} --version` failed (exit {}): {}",
-                bin.display(),
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
+            Ok(out) => Err(VagusError::ProbeFailed {
+                bin,
+                status: out.status,
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("running `{}`", bin.display())),
+            Err(source) => Err(VagusError::Probe { bin, source }),
         }
     }
 
@@ -119,7 +115,7 @@ impl Vagus {
         // Serialize before spawning: malformed metadata can never create an unowned note side effect.
         let frontmatter = provenance
             .frontmatter_json()
-            .context("serializing transcript provenance")?;
+            .map_err(VagusError::Provenance)?;
         let mut child = Command::new(&self.bin)
             .args(["add-note", title, "--source", source, "--print-path"])
             .env(FRONTMATTER_ENV, frontmatter)
@@ -127,26 +123,28 @@ impl Vagus {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("spawning `{} add-note`", self.bin.display()))?;
+            .map_err(|source| VagusError::Spawn {
+                bin: self.bin.clone(),
+                source,
+            })?;
 
         child
             .stdin
             .take()
-            .context("vagus stdin unavailable")?
+            .ok_or(VagusError::StdinUnavailable)?
             .write_all(body.as_bytes())
-            .context("writing note body to vagus stdin")?;
+            .map_err(VagusError::WriteBody)?;
 
-        let out = child.wait_with_output().context("waiting for vagus")?;
+        let out = child.wait_with_output().map_err(VagusError::Wait)?;
         if !out.status.success() {
-            bail!(
-                "vagus add-note failed (exit {}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            return Err(VagusError::AddNoteFailed {
+                status: out.status,
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            });
         }
         let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if path.is_empty() {
-            bail!("vagus add-note printed no path");
+            return Err(VagusError::NoPathPrinted);
         }
         Ok(PathBuf::from(path))
     }
@@ -276,7 +274,7 @@ mod tests {
     /// A unique temp dir per test, so parallel tests never share fake binaries.
     fn test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("corti-vagus-discover-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

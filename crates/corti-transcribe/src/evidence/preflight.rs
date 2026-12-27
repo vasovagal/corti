@@ -34,14 +34,13 @@ pub(super) fn check(bytes: &[u8], owned_cap: usize) -> Result<(), Error> {
         buffered: false,
     }
     .deserialize(&mut decoder);
-    if result.is_err() {
-        return Err(if budget.capacity {
+    result.and_then(|()| decoder.end()).map_err(|error| {
+        if budget.capacity {
             Error::Capacity
         } else {
-            Error::InvalidDocument
-        });
-    }
-    decoder.end().map_err(|_| Error::InvalidDocument)
+            Error::Json(error.classify())
+        }
+    })
 }
 
 struct Budget {
@@ -146,7 +145,7 @@ impl Key {
             Self::Epochs => std::mem::size_of::<corti_core::CaptureEpoch>(),
             Self::Spans => std::mem::size_of::<corti_core::QualitySpan>(),
             Self::Counts => 0,
-            _ => return None,
+            Self::Other | Self::Buffered | Self::Text | Self::Quality => return None,
         })
     }
 }

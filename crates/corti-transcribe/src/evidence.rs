@@ -2,11 +2,13 @@
 //! Content-bearing types deliberately implement neither Debug nor Clone.
 //! Existing TranscriptSegment stays unchanged; Markdown is a display, not a timing/recovery source.
 
+use std::collections::TryReserveError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
+use std::num::TryFromIntError;
 
 use crate::segment::{CleanupReason, CleanupStage, EchoVerdict};
-use corti_core::{QualityRecord, QualityTrack, TranscriptSegment};
+use corti_core::{QualityError, QualityRecord, QualityTrack, TranscriptSegment};
 use serde::{Deserialize, Serialize};
 
 #[path = "evidence/preflight.rs"]
@@ -70,17 +72,31 @@ impl<'a> RowLookup<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
+    #[error("transcript evidence capacity exceeded")]
     Capacity,
+    #[error("unsupported transcript evidence version")]
     InvalidVersion,
+    #[error("invalid transcript evidence identity")]
     InvalidIdentity,
+    #[error("invalid transcript evidence timing")]
     InvalidTiming,
+    #[error("invalid transcript evidence link")]
     InvalidLink,
+    #[error("invalid transcript evidence edit")]
     InvalidEdit,
-    InvalidQuality,
+    #[error("transcript evidence quality record is too large")]
+    QualityTooLarge,
+    #[error("invalid transcript evidence quality record")]
+    InvalidQuality(#[from] QualityError),
+    #[error("invalid transcript evidence document")]
     InvalidDocument,
-    Io,
+    #[error("transcript evidence JSON failed ({0:?})")]
+    Json(serde_json::error::Category),
+    #[error("writing transcript evidence failed: {0}")]
+    Io(io::ErrorKind),
+    #[error("transcript evidence is unavailable")]
     Unavailable,
 }
 
@@ -368,7 +384,13 @@ impl Write for CountWriter {
 
 fn wire_size(value: &impl Serialize, limit: usize) -> Result<usize, Error> {
     let mut counter = CountWriter { count: 0, limit };
-    serde_json::to_writer(&mut counter, value).map_err(|_| Error::Capacity)?;
+    serde_json::to_writer(&mut counter, value).map_err(|error| {
+        if error.is_io() {
+            Error::Capacity
+        } else {
+            Error::Json(error.classify())
+        }
+    })?;
     Ok(counter.count)
 }
 
@@ -459,7 +481,7 @@ impl Ledger {
         let projected_capacity = if self.document.groups.len() == self.document.groups.capacity() {
             replacement
                 .try_reserve_exact(self.document.groups.len() + 1)
-                .map_err(|_| Error::Capacity)?;
+                .map_err(|TryReserveError { .. }| Error::Capacity)?;
             vector_bytes(&replacement)
         } else {
             vector_bytes(&self.document.groups)
@@ -520,10 +542,16 @@ impl Ledger {
     /// Invalid/oversized input is rejected without silently replacing the previous authoritative record.
     pub fn set_final_quality(&mut self, quality: QualityRecord) -> Result<(), Error> {
         if quality_heap_bytes(&quality) > QUALITY_OWNED_RESERVE {
-            return Err(Error::InvalidQuality);
+            return Err(Error::QualityTooLarge);
         }
-        quality.validate().map_err(|_| Error::InvalidQuality)?;
-        wire_size(&quality, QUALITY_RESERVE).map_err(|_| Error::InvalidQuality)?;
+        quality.validate()?;
+        wire_size(&quality, QUALITY_RESERVE).map_err(|error| {
+            if error == Error::Capacity {
+                Error::QualityTooLarge
+            } else {
+                error
+            }
+        })?;
         self.document.final_quality = Some(quality);
         Ok(())
     }
@@ -579,7 +607,11 @@ impl Ledger {
     /// Production persistence can stream directly to its bounded atomic-file writer; no full JSON clone.
     pub fn write_json(&self, writer: impl Write) -> Result<(), Error> {
         self.serialized_len()?;
-        serde_json::to_writer(writer, &self.document).map_err(|_| Error::Io)
+        serde_json::to_writer(writer, &self.document).map_err(|error| {
+            error
+                .io_error_kind()
+                .map_or(Error::Json(error.classify()), Error::Io)
+        })
     }
 
     pub fn read_json(bytes: &[u8], cap: usize) -> Result<Self, Error> {
@@ -597,7 +629,7 @@ impl Ledger {
         let mut ledger = Self::with_limits(cap, owned_cap)?;
         preflight::check(bytes, owned_cap)?;
         let mut document: Document =
-            serde_json::from_slice(bytes).map_err(|_| Error::InvalidDocument)?;
+            serde_json::from_slice(bytes).map_err(|error| Error::Json(error.classify()))?;
         if document.schema_version != VERSION {
             return Err(Error::InvalidVersion);
         }
@@ -1057,8 +1089,9 @@ fn validate_cleanup<'a>(
                 {
                     return Err(Error::InvalidLink);
                 }
-            } else if input.get(usize::try_from(*position).map_err(|_| Error::InvalidLink)?)
-                != Some(original)
+            } else if input.get(
+                usize::try_from(*position).map_err(|TryFromIntError { .. }| Error::InvalidLink)?,
+            ) != Some(original)
             {
                 return Err(Error::InvalidLink);
             }
@@ -1127,7 +1160,11 @@ fn validate_cleanup<'a>(
                                 | EditKind::Case
                                 | EditKind::Whitespace
                         ),
-                        _ => false,
+                        CleanupStage::Sort
+                        | CleanupStage::EarlyEcho
+                        | CleanupStage::Echo
+                        | CleanupStage::Merge
+                        | CleanupStage::Backchannel => false,
                     };
                     if !allowed {
                         return Err(Error::InvalidEdit);
