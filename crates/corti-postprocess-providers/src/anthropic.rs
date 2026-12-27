@@ -166,7 +166,6 @@ impl AnthropicMessagesAdapter {
                     streaming: true,
                     structured_output: true,
                     explicit_prefix_cache: true,
-                    // The adapter omits all cache controls when provider caching is off.
                     implicit_cache_may_apply: false,
                 },
                 billing_basis: BillingBasis::MeteredEstimate,
@@ -309,8 +308,8 @@ impl AnthropicMessagesAdapter {
                 }
             }
             if let Some(code) = buffered_boundary {
-                // Reconcile terminal usage already buffered in this chunk, but emit no late text and do
-                // not read another network chunk after cancellation.
+                // Counts usage already in this chunk, but emits no late text and reads no further
+                // chunk after a cancel.
                 exchange.response.body_mut().cancel();
                 return Err(ExecFailure {
                     code,
@@ -401,7 +400,8 @@ impl ProviderAdapter for AnthropicMessagesAdapter {
                 Ok(terminal)
             }
             Err(failure) => {
-                // One terminal edge owns rejection for both HTTP and in-stream authentication failures.
+                // The only place that records a rejected credential, for HTTP and in-stream
+                // failures alike.
                 if failure.code == ErrorCode::AuthRejected {
                     self.credentials.mark_rejected();
                 }

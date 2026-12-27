@@ -1,5 +1,3 @@
-//! Bounded mic/tap alignment-loss accounting, independent of capture and decoder implementations.
-
 const MAX_LIVE_MISMATCH_INTERVALS: usize = crate::MAX_QUALITY_SPANS;
 const MISMATCH_WARN_EVERY: u64 = 100;
 
@@ -11,23 +9,21 @@ struct MismatchInterval {
     track: crate::QualityTrack,
 }
 
-/// Transient retained-frame facts awaiting the immutable capture snapshot. Each chunk supplies its
-/// writer position: neither tee drops nor unfilled source jumps are inferred from received lengths.
+// Neither tee drops nor source jumps can be inferred from the received lengths.
 #[derive(Default)]
 pub struct MicTapMismatches {
     count: u64,
     intervals: Vec<MismatchInterval>,
     omitted: u64,
     counter_saturated: bool,
-    /// Good chunks still establish the Start epoch and intervening source/layout boundaries needed
-    /// to encode a later mismatch. The bool rejects conflicting reuse of a retained epoch ID.
+    // Good chunks still establish the epochs needed to place a later mismatch; the bool marks a
+    // retained epoch id reused with different contents.
     epochs: Vec<(crate::CaptureEpoch, bool)>,
     omitted_epochs: u64,
     last_epoch_id: Option<u32>,
 }
 
 impl MicTapMismatches {
-    /// Observe one received chunk. Returns whether this new mismatch should emit a rate-limited warning.
     pub fn observe(
         &mut self,
         epoch: crate::CaptureEpoch,
@@ -51,7 +47,7 @@ impl MicTapMismatches {
                 },
             ))
         } else if (!mic_expected && mic_len != 0) || (!tap_expected && tap_len != 0) {
-            // Preserve unexpected samples too, but never certify a contradictory layout.
+            // Keep unexpected samples, but never certify a contradictory layout.
             Some((0, QualityTrack::Both))
         } else {
             None
@@ -121,10 +117,8 @@ impl MicTapMismatches {
         self.count == 1 || (self.count != 0 && self.count.is_multiple_of(MISMATCH_WARN_EVERY))
     }
 
-    /// An error before the finish verdict has no complete capture snapshot. Keep the source bindings
-    /// we did receive. This supplementary processing record is never capture/storage authority: the
-    /// receiver must merge it into independently loaded capture quality before recovery. Missing
-    /// bindings remain counted processing loss; a panic cannot erase an already-observed mismatch.
+    // Supplementary only: merge it into the capture quality loaded from storage before deciding any
+    // recovery.
     pub fn provisional_quality(&self) -> crate::QualityRecord {
         let mut capture = crate::QualityRecord::observed();
         capture.record_omitted_epochs(self.omitted_epochs);
@@ -295,7 +289,6 @@ mod tests {
         quality.insert_epoch(later).unwrap();
         let mut mismatch = MicTapMismatches::default();
         mismatch.observe(first, 0, 4_096, 4_096, 8_000);
-        // The middle tee chunk was not received; a large source jump also consumed no retained frames.
         mismatch.observe(later, 8_192, 4_059, 4_096, 8_000);
         mismatch.observe(later, 12_288, 4_096, 4_096, 8_000);
         let settled = mismatch.settle(&quality).unwrap();

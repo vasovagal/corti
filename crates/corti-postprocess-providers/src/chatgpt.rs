@@ -1,9 +1,4 @@
-//! Native ChatGPT subscription authentication and Responses transport.
-//!
-//! This module implements OpenAI's Codex device authorization flow and fixed ChatGPT Codex HTTP
-//! endpoints directly. It never launches or talks to a Codex app-server, and it never imports another
-//! application's credentials. The application injects a private credential store (the production app uses
-//! one non-synchronizing macOS Keychain item) and receives only secret-free readiness/display state.
+// Never imports another application's credentials.
 
 use std::sync::{MutexGuard, PoisonError};
 use std::{
@@ -53,8 +48,8 @@ pub const CHATGPT_CONSERVATIVE_MAX_OUTPUT_TOKENS: u64 = 8 * 1024;
 pub const CHATGPT_FALLBACK_CONTEXT_TOKENS: u64 = 128 * 1024;
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-/// Version of the Codex model-catalog protocol shape this adapter was verified against. This is not
-/// Corti's release number: the endpoint uses it to hide models that require a newer catalog client.
+// The catalog endpoint hides models from older clients, so this is the version of Codex it was
+// checked against and not Corti's.
 const CODEX_MODELS_CLIENT_VERSION: &str = "0.147.0";
 const DEVICE_CODE_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/usercode";
 const DEVICE_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/token";
@@ -72,28 +67,23 @@ const MAX_CATALOG_BODY_BYTES: usize = 4 * 1024 * 1024;
 const CATALOG_TIMEOUT_MICROS: u64 = 30_000_000;
 const MAX_ACCOUNT_ID_BYTES: usize = 4 * 1024;
 
-/// Combined clock contract used by OAuth expiry and bounded device polling.
 pub trait ChatGptClock: Clock + WallClock {}
 impl<T: Clock + WallClock + ?Sized> ChatGptClock for T {}
 
-/// Content-free failures from the application-owned credential store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ChatGptStoreError {
     #[error("ChatGPT credential store is unavailable")]
     Unavailable,
 }
 
-/// The only persistence seam for a Corti-owned ChatGPT credential document.
-///
-/// Implementations must not log, display, or forward the bytes. Production stores the complete rotating
-/// credential document in one non-synchronizing Keychain item.
+// Implementations must not log, show or forward these bytes.
 pub trait ChatGptCredentialStore: Send + Sync {
     fn load(&self) -> Result<Option<Vec<u8>>, ChatGptStoreError>;
     fn save(&self, document: &[u8]) -> Result<(), ChatGptStoreError>;
     fn clear(&self) -> Result<(), ChatGptStoreError>;
 }
 
-/// Sanitized device-auth/refresh failure. No variant can carry an OAuth body, token, account id, or URL.
+// No variant may carry a response body, token, account id or URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ChatGptAuthError {
     #[error("ChatGPT authorization is already in progress")]
@@ -131,7 +121,6 @@ impl ChatGptAuthError {
     }
 }
 
-/// Display-only values returned to the Preferences window.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChatGptDeviceAuthorization {
     verification_url: String,
@@ -201,11 +190,9 @@ struct AuthState {
     credentials_durable: bool,
     pending: Option<PendingLogin>,
     status: AuthStatus,
-    /// Unix seconds after which a transient auth error may be retried through an ordinary request.
-    /// A refresh that failed on the network is not permanent for the process: once this passes the
-    /// credential projects as usable again and the next call refreshes it.
+    // A refresh that failed on the network becomes usable again after this, instead of staying
+    // blocked until a relaunch.
     error_retry_after_unix: Option<i64>,
-    /// Consecutive transient auth failures, driving the retry backoff (30 s → 10 min).
     consecutive_errors: u32,
 }
 
@@ -357,9 +344,8 @@ impl ChatGptSubscriptionAuth {
                 login_id: pending.login_id.clone(),
             };
         }
-        // A transient error whose backoff has elapsed projects as usable again, so the coordinator
-        // dispatches and the next `request_credential` performs the refresh instead of the process
-        // staying blocked until a relaunch.
+        // Report it usable once the backoff has passed, because only a dispatched call performs the
+        // refresh.
         let retry_due = state.credentials.is_some()
             && state
                 .error_retry_after_unix
@@ -601,8 +587,7 @@ impl ChatGptSubscriptionAuth {
         Ok(())
     }
 
-    /// Opaque, account-specific scope identity for cache/request fencing. The account id itself never leaves
-    /// this module; switching ChatGPT accounts necessarily yields a different local scope.
+    // The account id never leaves this module, and another account always gives another scope.
     pub fn connection_scope_id(&self) -> Result<ConnectionScopeId, ChatGptAuthError> {
         let state = lock(&self.inner.state);
         let credentials = state.credentials.as_ref().ok_or(ChatGptAuthError::Absent)?;
@@ -754,8 +739,8 @@ impl ChatGptSubscriptionAuth {
             state.consecutive_errors = 0;
         }
         if let Err(error) = persisted {
-            // The provider has already rotated the refresh token. Keeping the new in-memory credential is
-            // the only way this process can continue; returning to the invalid predecessor would be worse.
+            // The provider has already rotated the token, so the new one in memory is the only one
+            // that works.
             tracing::error!(
                 event = "chatgpt_credential_save_failed",
                 error = %error,
@@ -978,18 +963,11 @@ impl Drop for TokenResponse {
     }
 }
 
-/// Request-body fields whose acceptance by the private Codex Responses endpoint is provider-controlled.
-///
-/// The defaults follow what the Codex CLI itself sends as understood at the time of writing: a low
-/// reasoning effort so JSON arrives before Corti's first-text deadline, no `max_output_tokens`, and a
-/// `text.verbosity` hint. Each is a flag so a rejected field can be switched off without a code change.
+// The endpoint is private and may start refusing a field, so each one can be switched off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatGptBodyOptions {
-    /// `reasoning.effort`; `None` sends no `reasoning` object and accepts the backend default.
     pub reasoning_effort: Option<String>,
-    /// Whether to send `max_output_tokens` (the catalog's per-model cap still bounds validation).
     pub send_max_output_tokens: bool,
-    /// Whether to send `text.verbosity: "low"`.
     pub send_verbosity: bool,
 }
 
@@ -1447,9 +1425,8 @@ fn validate_chatgpt_request(
         return Err(ErrorCode::PolicyBlocked.into());
     }
     validate_prompt_layout(request)?;
-    // The private endpoint owns its cache behaviour, so `Unavailable` is the truthful policy; `Off` is
-    // what a lane saved before that policy existed carries, and it asks for nothing the endpoint could
-    // refuse, so it is accepted rather than blocking the lane.
+    // `Off` comes from lanes saved before `Unavailable` existed and asks for nothing the endpoint
+    // could refuse.
     if !matches!(
         request.cache_policy.provider,
         ProviderCacheMode::Unavailable | ProviderCacheMode::Off
@@ -1907,7 +1884,6 @@ mod tests {
             CredentialState::Ready { .. }
         ));
 
-        // The credential is past its refresh margin and the token endpoint is unreachable.
         let error = auth.request_credential(false).unwrap_err();
         assert_eq!(error, ChatGptAuthError::Protocol);
         assert!(matches!(
@@ -1915,7 +1891,6 @@ mod tests {
             CredentialState::Error { .. }
         ));
 
-        // Still blocked one second before the backoff elapses …
         clock
             .unix
             .store(1_000 + AUTH_ERROR_RETRY_BASE_SECONDS - 1, Ordering::Relaxed);
@@ -1923,7 +1898,6 @@ mod tests {
             auth.credential_state(),
             CredentialState::Error { .. }
         ));
-        // … and usable again once it has, so the coordinator dispatches and the refresh is retried.
         clock
             .unix
             .store(1_000 + AUTH_ERROR_RETRY_BASE_SECONDS, Ordering::Relaxed);
@@ -1932,7 +1906,6 @@ mod tests {
             CredentialState::Ready { .. }
         ));
 
-        // A second failure doubles the backoff.
         let _ = auth.request_credential(false).unwrap_err();
         assert!(matches!(
             auth.credential_state(),
@@ -1955,7 +1928,6 @@ mod tests {
             CredentialState::Ready { .. }
         ));
 
-        // A successful refresh clears the backoff entirely.
         responses.lock().unwrap().push_back(response(
             200,
             json!({"access_token":jwt("account-one"),"refresh_token":"refresh-two","expires_in":3600}),

@@ -14,7 +14,6 @@ workspace = true
 thiserror = { workspace = true }
 chrono = { workspace = true }
 corti-core = { workspace = true }
-# Payloads are JSON strings; serde_json's default (sorted-key) Map makes equal payloads byte-equal,
-# which the active-job dedupe index relies on.
+# Its default map sorts keys, so equal payloads are equal bytes, which finding duplicate jobs relies on.
 serde_json = { workspace = true }
 rusqlite = { workspace = true }

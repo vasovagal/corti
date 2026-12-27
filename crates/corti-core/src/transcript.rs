@@ -1,28 +1,15 @@
-//! A diarized, timestamped transcript and its Markdown rendering.
-//!
-//! This is the common output shape every transcription backend produces (`corti-transcribe`), and the
-//! input to note filing (`corti-vagus`). The type renders its own Markdown so that filing depends only on
-//! `corti-core`, not on any particular backend.
-//!
-//! Markdown is display-only: it rounds starts and does not carry end times. The local versioned
-//! evidence record in `corti-transcribe::evidence` is the canonical timing/pre-cleanup store; never
-//! reconstruct precise source timing or original ASR text from a rendered or rewritten note.
+// The Markdown rounds starts and drops ends, so never reconstruct timing from it.
 
 use serde::{Deserialize, Serialize};
 
-/// Who spoke a segment. The near-end mic track is always `Me`; everyone else is an `Other` with a display
-/// label (e.g. AWS speaker `spk_0` → `Speaker 1`, or simply `Them` for the far-end track).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "label")]
 pub enum Speaker {
-    /// The user (the near-end mic track).
     Me,
-    /// Any other speaker, with a display label.
     Other(String),
 }
 
 impl Speaker {
-    /// The label shown in rendered Markdown.
     pub fn display(&self) -> &str {
         match self {
             Speaker::Me => "Me",
@@ -31,18 +18,15 @@ impl Speaker {
     }
 }
 
-/// One contiguous utterance by a single speaker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptSegment {
     pub speaker: Speaker,
-    /// Seconds from the start of the recording.
+    // `start` and `end` are seconds from the start of the recording.
     pub start: f64,
-    /// Seconds from the start of the recording.
     pub end: f64,
     pub text: String,
 }
 
-/// A full diarized transcript: an ordered list of segments.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DiarizedTranscript {
     pub segments: Vec<TranscriptSegment>,
@@ -53,10 +37,8 @@ impl DiarizedTranscript {
         Self { segments }
     }
 
-    /// Render as a Markdown note body: one line per segment, `**[mm:ss] Speaker:** text`, in start
-    /// order (#157: the live path splices `Me` batches into the `Them` stream, so segment order is not
-    /// time order; a stable sort keeps same-start segments as they arrived). Empty transcripts render a
-    /// placeholder line.
+    // Sorted here because the live path splices the mic's batches in out of time order; the sort is
+    // stable so ties keep arrival order.
     pub fn to_markdown(&self) -> String {
         if self.segments.is_empty() {
             return "_(no speech transcribed)_\n".to_string();
@@ -75,10 +57,7 @@ impl DiarizedTranscript {
         out
     }
 
-    /// The tolerant inverse of [`to_markdown`](Self::to_markdown): every line of the form
-    /// `**[mm:ss] Speaker:** text` (or `h:mm:ss`) becomes a segment whose `end` equals its `start`
-    /// (the note carries no end times); anything else — frontmatter, headings, blank lines, prose — is
-    /// ignored. Segments keep file order; render with `to_markdown` to sort them.
+    // `end` equals `start`, because a note carries no end times.
     pub fn parse_markdown(text: &str) -> Self {
         let segments = text.lines().filter_map(parse_turn_line).collect();
         Self { segments }
@@ -124,7 +103,6 @@ fn parse_timestamp(stamp: &str) -> Option<f64> {
     Some(total as f64)
 }
 
-/// Format seconds as `mm:ss`, or `h:mm:ss` past an hour.
 fn fmt_timestamp(seconds: f64) -> String {
     let total = seconds.max(0.0) as u64;
     let h = total / 3600;

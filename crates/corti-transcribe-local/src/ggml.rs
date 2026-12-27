@@ -1,11 +1,3 @@
-//! transcribe.cpp (GGML) ASR stage — the ADR 0011 spike engine.
-//!
-//! Runs the same NVIDIA Parakeet-TDT-0.6B-v3 the sherpa engine uses, but as a single GGUF file through
-//! the `transcribe-cpp` crate (GGML runtime; Metal is enabled automatically on Apple Silicon — the GPU
-//! path ADR 0003 could not get from ONNX Runtime's CoreML EP). Only the per-region decode lives here:
-//! resampling, Silero VAD and pyannote diarization stay on sherpa-onnx, so a bench run compares exactly
-//! the ASR runtime.
-
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
 
@@ -17,24 +9,16 @@ use transcribe_cpp::{
     Backend, Model, ModelOptions, RunOptions, Session, SessionOptions, TimestampKind, Transcript,
 };
 
-/// Default GGUF filename expected under the model dir. Q8_0 is the tier closest to the shipping sherpa
-/// int8 ONNX (upstream WER 1.94% vs the 1.95% F32 reference on LibriSpeech test-clean).
+// The tier closest to the int8 ONNX model that ships.
 pub const DEFAULT_GGUF_FILE: &str = crate::models::GGML_FILE;
-/// Pinned transcribe.cpp source revision used by this build (latest upstream `main` when ADR 0011 was
-/// validated). Cargo also pins this revision; the constant makes diagnostics and the ADR auditable.
+// Cargo pins the same revision; keep the two equal.
 pub const TRANSCRIBE_CPP_REV: &str = "553f1099a2b3a5bc4421894be171f09960fc0f3a";
-/// Where to fetch [`DEFAULT_GGUF_FILE`] (the transcribe.cpp author's official GGUF port), pinned to the
-/// exact Hugging Face repository revision whose SHA-256 is recorded in [`crate::models::model_catalog`].
+// Pinned to the revision whose checksum is in `model_catalog`.
 pub const DEFAULT_GGUF_URL: &str = crate::models::GGML_URL;
 
-/// The native library defaults to extremely verbose stderr diagnostics (including one line per decoder
-/// region and Metal pipeline). Corti emits its own bounded structured load/decode events instead; silence
-/// the process-global native sink once before the first model load so long calls cannot flood diagnostics.
+// The native library writes a line per region to stderr by default, which would flood a long call.
 static QUIET_NATIVE_LOGS: Once = Once::new();
 
-/// Resolve the GGUF to load: the explicit override, else `<model_dir>/`[`DEFAULT_GGUF_FILE`], failing
-/// with the one-line download command when the file is missing (mirrors `models::discover`'s
-/// actionable-error contract; spike-era manual fetch, no `fetch-models.sh` entry yet).
 pub fn resolve_gguf(
     override_path: Option<PathBuf>,
     model_dir: &Path,
@@ -46,19 +30,13 @@ pub fn resolve_gguf(
     Ok(path)
 }
 
-/// A loaded transcribe.cpp model with one decode session, shareable across channels.
-///
-/// `Session::run` takes `&mut self`, so the session sits behind a `Mutex`; that also supplies the `Sync`
-/// the `Arc<Asr>` sharing in the live path needs (`Session` is `Send` but not `Sync`). The lock costs
-/// nothing extra: transcribe.cpp serializes compute per model internally anyway.
+// The lock also gives the `Sync` that sharing needs; the library already runs one decode at a time.
 pub struct GgmlAsr {
     session: Mutex<Session>,
 }
 
 impl GgmlAsr {
-    /// Load the GGUF with required Metal (no silent CPU fallback) and open a session. Logged like the
-    /// sherpa `model loaded` lines (issue #76), including the actual Metal device — the load-bearing fact
-    /// for the ADR 0011 benchmark.
+    // Metal is required, because a silent CPU fallback would falsify the benchmark.
     pub fn load(gguf: &Path, num_threads: i32) -> Result<Self, GgmlError> {
         if num_threads <= 0 {
             return Err(GgmlError::InvalidThreadCount);
@@ -110,8 +88,7 @@ impl GgmlAsr {
         })
     }
 
-    /// Decode one 16 kHz mono VAD region; word times are lifted by `offset_sec` to absolute call time.
-    /// Preserve partial native output and report incompleteness separately from its words.
+    // Keeps partial output and reports it as incomplete.
     pub(crate) fn asr_segment(&self, samples_16k: &[f32], offset_sec: f64) -> DecodedRegion {
         let opts = RunOptions {
             timestamps: TimestampKind::Word,
@@ -164,10 +141,8 @@ fn ggml_result(
     DecodedRegion { words, status }
 }
 
-/// Map a transcribe.cpp [`Transcript`] (times in ms, region-relative) to corti [`Word`]s (seconds,
-/// absolute). Prefers word rows; degrades to one `Word` per segment, then to one `Word` for the bare
-/// text — coarser times, but transcribed speech is never silently dropped just because a family/build
-/// produced no fine alignment.
+// Falls back to segments and then to the bare text, so speech is never dropped for lack of fine
+// timing.
 fn words_from(t: &Transcript, offset_sec: f64) -> Vec<Word> {
     let word = |t0_ms: i64, t1_ms: i64, text: &str| {
         let text = text.trim();
@@ -266,8 +241,8 @@ mod tests {
         );
     }
 
-    /// CI infrastructure probe: inspect the native Result directly, since the production adapter's
-    /// empty word list cannot distinguish silence from a failed decoder before the #163 fix.
+    // Reads the native result directly, because an empty word list can't tell silence from a
+    // failure.
     #[test]
     #[ignore = "needs pinned GGUF and synthetic 16 kHz WAV; writes CORTI_VERIFY_METAL_RESULT"]
     fn quality_probe_metal() {
@@ -325,7 +300,7 @@ mod tests {
         };
         let words = words_from(&t, 10.0);
         assert_eq!(words.len(), 2);
-        assert_eq!(words[0].text, "hello"); // trimmed
+        assert_eq!(words[0].text, "hello");
         assert!((words[0].start - 10.0).abs() < 1e-9);
         assert!((words[0].end - 10.4).abs() < 1e-9);
         assert!((words[1].start - 10.5).abs() < 1e-9);
@@ -333,7 +308,6 @@ mod tests {
 
     #[test]
     fn falls_back_to_segments_then_text() {
-        // No word rows → one Word per segment.
         let t = Transcript {
             text: "a b".into(),
             segments: vec![transcribe_cpp::Segment {
@@ -349,7 +323,6 @@ mod tests {
         assert_eq!(words[0].text, "a b");
         assert!((words[0].start - 6.0).abs() < 1e-9);
 
-        // No rows at all → the bare text at the region start.
         let t = Transcript {
             text: " just text ".into(),
             ..Default::default()
@@ -359,7 +332,6 @@ mod tests {
         assert_eq!(words[0].text, "just text");
         assert!((words[0].start - 3.0).abs() < 1e-9);
 
-        // Empty/whitespace rows do not suppress the coarser non-empty fallback.
         let t = Transcript {
             text: "fallback".into(),
             words: vec![transcribe_cpp::Word {
@@ -374,7 +346,6 @@ mod tests {
         };
         assert_eq!(words_from(&t, 2.0)[0].text, "fallback");
 
-        // Nothing anywhere → no words.
         assert!(words_from(&Transcript::default(), 0.0).is_empty());
     }
 }

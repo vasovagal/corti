@@ -1,31 +1,17 @@
-//! The review session: walk the suspects, ask, and persist each accepted rule immediately.
-//!
-//! The session is pure over an injected [`ReviewIo`] so it is testable with scripted answers; the CLI
-//! supplies a terminal implementation and a `persist` closure that re-reads the document, checks the
-//! revision it last saw, and writes atomically.
-
 use crate::document::{LexiconRule, RuleSource};
 use crate::heuristics::{Suspect, SuspectKind};
 
-/// What the owner decided about one suspect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
-    /// The transcript is right (or not worth a rule).
     Keep,
-    /// Add a rule replacing the suspect token with this text.
     Rule { to: String },
-    /// Add a rule with an explicit `from` (a phrase around the token) and `to`.
     RuleFrom { from: String, to: String },
-    /// Skip every remaining suspect of the same kind.
     SkipKind,
-    /// Stop the session.
     Quit,
 }
 
 pub trait ReviewIo {
-    /// Present one suspect (`index` of `total`) and return the decision.
     fn decide(&mut self, suspect: &Suspect, index: usize, total: usize) -> Decision;
-    /// Show a one-line message (a saved rule, a refused one).
     fn notify(&mut self, message: &str);
 }
 
@@ -39,8 +25,6 @@ pub struct ReviewSummary {
     pub quit: bool,
 }
 
-/// Run the session. `persist` receives each accepted rule and returns `Err(reason)` when it could not
-/// be saved (a stale revision, a self-matching rule); the session reports it and continues.
 pub fn run_review(
     suspects: &[Suspect],
     io: &mut dyn ReviewIo,
@@ -115,7 +99,6 @@ fn accept(
     }
 }
 
-/// A one-line description of a suspect for terminal prompts.
 pub fn describe(suspect: &Suspect) -> String {
     let what = match &suspect.kind {
         SuspectKind::NearMiss { term } => {

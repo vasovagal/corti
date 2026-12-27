@@ -1,31 +1,15 @@
-//! One derivation of a lane's provider-side cache policy from the selected model's capabilities.
-//!
-//! Before this existed the policy was chosen in the Settings UI, re-checked in the app's selection
-//! validator, in the coordinator and in every adapter — and a Gemini lane could never be saved because
-//! the acknowledgement the persisted document demanded had no writer (#144). The rule now lives here and
-//! the other checks merely confirm it.
-
 use corti_postprocess::{ModelDescriptor, ProviderCacheMode, ProviderId};
 
-/// Transport id of the native ChatGPT subscription path, whose private endpoint owns cache behaviour.
 pub const CHATGPT_SUBSCRIPTION_TRANSPORT: &str = "chatgpt_subscription";
 
-/// Why a model cannot be used under any policy the owner has agreed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CachePolicyBlock {
-    /// The model caches implicitly on the provider side whether or not Corti asks, so the owner must
-    /// acknowledge provider-side retention before the lane may use it.
+    // The provider caches whether or not Corti asks, so the owner has to agree to that retention
+    // first.
     AcknowledgementRequired { provider: ProviderId },
 }
 
-/// The provider cache mode a lane must carry for `model`, given whether the owner has acknowledged
-/// provider-side caching for that provider.
-///
-/// - ChatGPT subscription: `Unavailable` — the endpoint decides; nothing to acknowledge.
-/// - Implicit-cache models (Gemini): `UnavoidableImplicit` once acknowledged, otherwise blocked.
-/// - Explicit-prefix models (OpenAI, Anthropic, Claude on Vertex): `ExplicitStablePrefix` once
-///   acknowledged, `Off` until then — the lane works either way.
-/// - Everything else: `Off`.
+// The one place this policy is derived; every other check only confirms it.
 pub fn effective_provider_cache(
     model: &ModelDescriptor,
     acknowledged: bool,
@@ -48,8 +32,6 @@ pub fn effective_provider_cache(
     Ok(ProviderCacheMode::Off)
 }
 
-/// Whether `stored` is a policy the adapters accept for `model` right now — used to flag a lane whose
-/// saved policy predates the acknowledgement or the model's classification.
 pub fn stored_policy_is_acceptable(
     model: &ModelDescriptor,
     stored: ProviderCacheMode,

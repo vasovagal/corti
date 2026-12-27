@@ -1,6 +1,5 @@
-//! Bounded, transient decode facts. No words, audio or backend error strings belong in these types.
-//! Input frames count all samples supplied to one channel, cumulatively across input-rate changes.
-//! They are neither VAD-rate frames nor retained-WAV positions; received chunks bind those clocks.
+// No words, audio or backend error text may enter these types; frames count the samples given to
+// one channel, not positions in the WAV.
 
 use corti_core::quality_mapping::insert_retained_forced_boundary;
 use corti_core::{
@@ -57,10 +56,8 @@ pub struct RegionOutcome {
     pub status: RegionStatus,
 }
 
-/// A drainable report, separate from words. Success saturation records metadata degradation without
-/// changing completeness or hiding a later failure: a failure replaces a stored success, or increments
-/// the failure overflow count. Metadata and failure counter saturation have separate semantics.
-/// Channel owners retain their own sticky completeness flag when they drain this report.
+// A failure replaces a stored success or counts as an overflowed failure, so a full report never
+// hides one.
 #[derive(Debug, Clone, Default)]
 pub struct DecodeReport {
     outcomes: Vec<RegionOutcome>,
@@ -124,7 +121,7 @@ impl DecodeReport {
         }
     }
 
-    /// A dropped successful report or validated clock-history entry is metadata loss, not failed ASR.
+    // Lost metadata isn't a failed decode.
     pub fn omit_metadata(&mut self) {
         add_count(
             &mut self.omitted_metadata,
@@ -173,9 +170,7 @@ struct ReceivedRun {
     retained_start: u64,
 }
 
-/// One channel's exact received-input mapping, bounded to 256 coalesced runs. Missing runs are gaps,
-/// never permission to extrapolate. Each dropped nonempty run retains a degraded-only omission
-/// count. This is transient mapping, not another persisted quality model.
+// A missing run is a gap and never permission to extrapolate.
 #[derive(Debug, Default)]
 pub struct ReceivedAudioMap {
     frames: u64,
@@ -190,7 +185,7 @@ impl ReceivedAudioMap {
         self.frames
     }
 
-    /// Call before AEC buffering, once per received channel interval (including aligned padding).
+    // Call it before echo cancellation buffers the chunk, padding included.
     pub fn observe_input(
         &mut self,
         epoch: CaptureEpoch,
@@ -275,9 +270,8 @@ fn fact_class(cause: QualityCause) -> QualityClass {
     }
 }
 
-/// Keeps bounded processing-loss and boundary facts until Finish capture authority is available. A
-/// first received epoch greater than zero stays exactly bound even though a provisional record
-/// cannot describe it without the missing Start epoch. Only `settle` creates durable quality spans.
+// An input epoch after zero stays bound even though the start is unknown until the final capture
+// record.
 #[derive(Debug, Default)]
 pub struct DecodeQualityTracker {
     mic: ReceivedAudioMap,
@@ -289,12 +283,8 @@ pub struct DecodeQualityTracker {
 }
 
 impl DecodeQualityTracker {
-    /// Mark the last received input frame before an established nonempty cut: `[cut - 1, cut)`.
-    /// This is a boundary location, not the extent of affected speech or lost audio. `input_frame`
-    /// uses this track's cumulative input clock, never the common app clock without origin mapping.
-    /// Zero means no owned input and records nothing. Use each track separately with unequal origins;
-    /// `Both` is valid only for equal local input cuts. Call once when selecting a forced fence;
-    /// repeated settlement uses the same original capture authority and preserves the marker.
+    // Marks where a forced cut fell, on this track's own clock, and not how much speech it
+    // affected; call it once for each forced fence.
     pub fn mark_forced_boundary(&mut self, track: QualityTrack, input_frame: u64) {
         if let Some(start_frame) = input_frame.checked_sub(1) {
             self.record_input_fact(
@@ -316,7 +306,7 @@ impl DecodeQualityTracker {
         }
     }
 
-    /// Record each track independently; Both is suitable only when their input clocks coincide.
+    // `Both` is right only when the two input clocks agree.
     pub fn observe_input(
         &mut self,
         track: QualityTrack,
@@ -356,8 +346,7 @@ impl DecodeQualityTracker {
         }
     }
 
-    /// A failed append loses the actual per-track input interval belonging to that window. Cache
-    /// exhaustion after a successful append is not a window loss and must not call this method.
+    // Only for a failed append: running out of cache afterwards loses nothing from the window.
     pub fn record_window_not_filed(&mut self, track: QualityTrack, span: InputSpan) {
         if span.start_frame == span.end_frame {
             return;
@@ -365,8 +354,7 @@ impl DecodeQualityTracker {
         self.record_input_fact(track, span, QualityCause::WindowNotFiled);
     }
 
-    /// For callers already holding a WAV interval. Unlike logical-input failures, no received-run
-    /// binding is required; settlement splits it against the final authoritative capture epochs.
+    // Already on the WAV's clock, so it needs no received run.
     pub fn record_retained_processing_loss(
         &mut self,
         track: QualityTrack,
@@ -399,7 +387,6 @@ impl DecodeQualityTracker {
         } else {
             &self.tap
         };
-        // Bounded copy lets us retain the facts while walking the immutable mapping inventory.
         let runs = map.runs.clone();
         let mut cursor = span.start_frame;
         for run in runs {
@@ -461,14 +448,14 @@ impl DecodeQualityTracker {
         }
     }
 
-    /// Append this tracker's facts once to the original capture authority. Repeating settlement
-    /// with that same authority is idempotent; an already-settled result is not the capture baseline.
+    // Repeating this with the same capture record changes nothing; never pass an already settled
+    // record.
     pub fn settle(&self, capture: &QualityRecord) -> Result<QualityRecord, QualityError> {
         capture.validate()?;
         let mut quality = capture.clone();
         let (omitted_metadata, metadata_counter_saturated) = self.metadata_omissions();
-        // Dropped successful outcomes and clock/mapping bookkeeping do not mean that decoding failed.
-        // An actual failure in an unmapped interval is counted independently as processing loss.
+        // Dropped successes and lost mappings aren't failed decodes; a real failure is counted
+        // separately.
         quality.record_omitted_spans(
             QualityClass::DegradedOnly,
             QualityResolution::Outstanding,
@@ -527,8 +514,8 @@ impl DecodeQualityTracker {
         (omitted, saturated)
     }
 
-    /// Best-effort panic/error carrier only. It cannot certify capture or storage; final settlement
-    /// must use the original tracker plus the authoritative Finish record, not this approximation.
+    // Only for a panic or error path; the final record must come from the tracker and the finished
+    // capture.
     pub fn provisional_quality(&self) -> QualityRecord {
         let mut capture = QualityRecord::observed();
         let mut epochs: Vec<_> = self
@@ -766,7 +753,7 @@ mod tests {
         assert_eq!(settled.completeness(), SourceCompleteness::Incomplete);
         assert!(settled.requires_batch_recovery());
         assert_eq!(tracker.settle(&authority).unwrap(), settled);
-        // The existing loss API must not silently accept a degraded-only cause.
+        // This API must refuse a cause that only degrades metadata.
         let mut wrong_api = DecodeQualityTracker::default();
         wrong_api.record_retained_processing_loss(
             QualityTrack::Mic,
@@ -862,7 +849,7 @@ mod tests {
         tracker.record_report(QualityTrack::Mic, std::mem::take(&mut left));
         let authority = capture(&[epoch()]);
         let quality = tracker.settle(&authority).unwrap();
-        // One prior omission on the left, two on the right, and 256 during the bounded merge.
+        // One earlier omission on the left, two on the right and 256 from the merge.
         assert_eq!(quality.overflow.omitted_spans, [0, 0, 259]);
         assert_eq!(quality.overflow.outstanding_omitted_spans, [0, 0, 259]);
         assert_eq!(tracker.settle(&authority).unwrap(), quality);
@@ -926,7 +913,6 @@ mod tests {
         assert_eq!(quality.overflow.omitted_spans, [0, 0, 10]);
         assert_eq!(quality.completeness(), SourceCompleteness::Complete);
         assert!(!quality.requires_batch_recovery());
-        // The last received run was omitted. Its actual failed decoding is independent loss.
         fail(
             &mut tracker,
             QualityTrack::Mic,
@@ -1032,7 +1018,6 @@ mod tests {
         };
         let mut tracker = DecodeQualityTracker::default();
         tracker.observe_input(QualityTrack::Mic, epoch(), 0, 4_096);
-        // The middle tee chunk was never received. Observe the next chunk before an AEC-delayed report.
         tracker.observe_input(QualityTrack::Mic, later, 8_192, 4_096);
         fail(&mut tracker, QualityTrack::Mic, 4_090, 4_110);
         let settled = tracker.settle(&capture(&[epoch(), later])).unwrap();
@@ -1174,7 +1159,7 @@ mod tests {
             )
             .unwrap();
         let settled = tracker.settle(&authority).unwrap();
-        // Seven inherited facts, two omitted received runs and two omitted successful reports.
+        // Seven inherited facts, two omitted runs and two omitted reports.
         assert_eq!(settled.overflow.omitted_spans, [0, 0, 11]);
         assert_eq!(settled.overflow.outstanding_omitted_spans, [0, 0, 11]);
         assert!(settled.spans.is_empty());
@@ -1191,7 +1176,6 @@ mod tests {
             [0, 0, 4]
         );
 
-        // An actual decode failure in the omitted run is separately counted processing loss.
         fail(
             &mut tracker,
             QualityTrack::Tap,

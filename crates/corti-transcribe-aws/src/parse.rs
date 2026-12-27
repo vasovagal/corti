@@ -1,25 +1,8 @@
-//! Parse AWS Transcribe output into a [`DiarizedTranscript`].
-//!
-//! For a 2-channel mic+tap WAV (ch0 = me/mic, ch1 = them/tap) corti runs the job with
-//! `ChannelIdentification` on, so AWS transcribes each channel separately and emits
-//! `results.channel_labels.channels[]`, each labelled `ch_0` / `ch_1` with its own word `items[]`. That
-//! maps deterministically to speakers — `ch_0` ⇒ [`Speaker::Me`], anything else ⇒
-//! [`Speaker::Other`]`("Them")` — with no energy-alignment heuristics
-//! ([`parse_channel_transcript`]).
-//!
-//! For a 1-channel tap-only ("webinar") WAV, AWS can't do channel identification, so the job is plain and
-//! the result is a single flat `results.items[]` stream; every utterance is the far-end "Them"
-//! ([`parse_single_channel_transcript`]).
-//!
-//! This module is pure (no AWS, no IO) so the join logic is unit-tested against canned JSON.
-
 use corti_core::{DiarizedTranscript, Speaker};
 use corti_transcribe::segment::{SEGMENT_GAP, Word, merge_by_time, words_to_segments};
 use serde::Deserialize;
 
 use crate::error::{AwsError, Result};
-
-// ---- AWS Transcribe result JSON (only the fields we use) ----
 
 #[derive(Debug, Deserialize)]
 struct Root {
@@ -28,9 +11,8 @@ struct Root {
 
 #[derive(Debug, Deserialize)]
 struct Results {
-    /// Present when the job ran with channel identification (2-track mic+tap).
+    // Present only when the job ran with channel identification.
     channel_labels: Option<ChannelLabels>,
-    /// The flat word-item stream of a plain (single-channel / tap-only) job.
     #[serde(default)]
     items: Vec<Item>,
 }
@@ -49,7 +31,7 @@ struct Channel {
 
 #[derive(Debug, Deserialize)]
 struct Item {
-    /// Absent for punctuation.
+    // Absent for punctuation.
     start_time: Option<String>,
     end_time: Option<String>,
     #[serde(rename = "type")]
@@ -63,7 +45,6 @@ struct Alternative {
     content: String,
 }
 
-/// Parse a channel-identification transcript JSON into a single, time-ordered [`DiarizedTranscript`].
 pub fn parse_channel_transcript(json: &str) -> Result<DiarizedTranscript> {
     let root: Root = serde_json::from_str(json).map_err(AwsError::ParseTranscript)?;
     let channels = root
@@ -81,21 +62,18 @@ pub fn parse_channel_transcript(json: &str) -> Result<DiarizedTranscript> {
             SEGMENT_GAP,
         ));
     }
-    // Interleave both channels into one timeline.
     Ok(DiarizedTranscript::new(merge_by_time(segments)))
 }
 
-/// Parse a plain (non-channel-identification) transcript JSON — a tap-only / mono recording — into a
-/// [`DiarizedTranscript`] with every utterance attributed to the far-end ("Them") track.
 pub fn parse_single_channel_transcript(json: &str) -> Result<DiarizedTranscript> {
     let root: Root = serde_json::from_str(json).map_err(AwsError::ParseTranscript)?;
     let words = items_to_words(&root.results.items);
     let segments = words_to_segments(&words, Speaker::Other("Them".to_string()), SEGMENT_GAP);
-    // Items are already time-ordered, but sort defensively to match the channel path.
+    // Already in time order; sorted anyway to match the channel path.
     Ok(DiarizedTranscript::new(merge_by_time(segments)))
 }
 
-/// Map a channel label to its speaker: `ch_0` is the near-end mic (me); any other channel is the far end.
+// `ch_0` is the microphone.
 fn speaker_for(channel_label: &str) -> Speaker {
     if channel_label == "ch_0" {
         Speaker::Me
@@ -104,10 +82,6 @@ fn speaker_for(channel_label: &str) -> Speaker {
     }
 }
 
-/// Convert a channel's word/punctuation items into timestamped [`Word`]s. Punctuation items (no
-/// timestamps) glue onto the preceding word with no leading space; a leading punctuation with no word to
-/// attach to is dropped; pronunciation items without timestamps are skipped. The shared
-/// [`words_to_segments`] then groups these into pause-split segments (keeping the historical behaviour).
 fn items_to_words(items: &[Item]) -> Vec<Word> {
     let mut out: Vec<Word> = Vec::new();
 
@@ -118,14 +92,12 @@ fn items_to_words(items: &[Item]) -> Vec<Word> {
         };
 
         if item.kind == "punctuation" {
-            // Attach to the current word; drop a leading punctuation with no word to attach to.
             if let Some(w) = out.last_mut() {
                 w.text.push_str(content);
             }
             continue;
         }
 
-        // Pronunciation: needs timestamps to place it.
         let (start, end) = match (
             item.start_time.as_deref().and_then(parse_time),
             item.end_time.as_deref().and_then(parse_time),
@@ -143,7 +115,6 @@ fn items_to_words(items: &[Item]) -> Vec<Word> {
     out
 }
 
-/// Parse an AWS timestamp string (seconds, e.g. `"4.86"`) into an `f64`.
 fn parse_time(s: &str) -> Option<f64> {
     s.parse::<f64>().ok()
 }
@@ -152,8 +123,6 @@ fn parse_time(s: &str) -> Option<f64> {
 mod tests {
     use super::*;
 
-    // Two channels: ch_0 (me) with a pause that splits two segments + trailing punctuation;
-    // ch_1 (them) speaking in between so the merged timeline interleaves.
     const SAMPLE: &str = r#"
     {
       "jobName": "demo",
@@ -191,11 +160,10 @@ mod tests {
     #[test]
     fn maps_channels_to_me_and_them_and_interleaves_by_time() {
         let t = parse_channel_transcript(SAMPLE).unwrap();
-        // Three segments: ch0 [0.0-0.8], ch1 [2.0-2.9], ch0 [6.0-6.5], sorted by start.
         assert_eq!(t.segments.len(), 3);
 
         assert_eq!(t.segments[0].speaker, Speaker::Me);
-        assert_eq!(t.segments[0].text, "Morning team."); // gap-joined + glued punctuation
+        assert_eq!(t.segments[0].text, "Morning team.");
         assert_eq!(t.segments[0].start, 0.0);
         assert_eq!(t.segments[0].end, 0.8);
 
@@ -204,7 +172,7 @@ mod tests {
         assert_eq!(t.segments[1].start, 2.0);
 
         assert_eq!(t.segments[2].speaker, Speaker::Me);
-        assert_eq!(t.segments[2].text, "Thanks"); // split from segment 0 by the >1.5s gap
+        assert_eq!(t.segments[2].text, "Thanks");
         assert_eq!(t.segments[2].start, 6.0);
     }
 
@@ -250,8 +218,6 @@ mod tests {
 
     #[test]
     fn single_channel_attributes_everything_to_them() {
-        // A plain (tap-only / mono) job: a flat results.items stream with a >1.5s gap splitting two
-        // segments and trailing punctuation glued on, every segment attributed to "Them".
         let json = r#"{ "results": {
             "transcripts": [{ "transcript": "ignored" }],
             "items": [
@@ -275,7 +241,6 @@ mod tests {
 
     #[test]
     fn single_channel_with_no_items_is_empty() {
-        // No `items` (and no `channel_labels`) → empty transcript, not an error.
         let t = parse_single_channel_transcript(r#"{ "results": { "transcripts": [] } }"#).unwrap();
         assert!(t.segments.is_empty());
     }

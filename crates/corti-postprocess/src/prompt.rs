@@ -45,7 +45,6 @@ pub enum PromptSection {
     Question,
 }
 
-/// One provider-independent message in canonical order. Content-bearing debug output is redacted.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PromptMessage {
     role: PromptRole,
@@ -77,11 +76,8 @@ impl fmt::Debug for PromptMessage {
     }
 }
 
-/// Versioned prompt bytes plus the exact provider stable-prefix boundary.
-///
-/// The first two messages are immutable developer policy/schema. The third is a stable-prefix user message
-/// containing delimited, explicitly untrusted word-bank data; steering and transcript/question content follow.
-/// No call/session/time/account value is accepted by this API.
+// The first two messages never vary and the third is untrusted word-bank data; nothing about the
+// call, session, time or account may enter.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CanonicalPrompt {
     task: PromptTask,
@@ -102,8 +98,7 @@ impl fmt::Debug for CanonicalPrompt {
     }
 }
 
-/// One learned correction the model should apply as well (the lexicon rendered for the prompt). Both
-/// sides are untrusted owner data, delimited inside the word-bank message.
+// Both sides are untrusted and stay delimited inside the word-bank message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PromptCorrection {
     pub from: String,
@@ -120,8 +115,7 @@ impl CanonicalPrompt {
         Self::rewrite_with_corrections(word_bank, &[], effective_steering, context, targets)
     }
 
-    /// [`rewrite`](Self::rewrite) with the lexicon's corrections rendered into the stable prefix. With
-    /// no corrections the bytes are identical to `rewrite`, so an empty lexicon changes no cache key.
+    // An empty lexicon has to give the same bytes as `rewrite`, or every cache key would change.
     pub fn rewrite_with_corrections(
         word_bank: &WordBankDocument,
         corrections: &[PromptCorrection],
@@ -186,7 +180,6 @@ impl CanonicalPrompt {
         )
     }
 
-    /// [`question`](Self::question) with the lexicon's corrections in the stable prefix.
     pub fn question_with_corrections(
         word_bank: &WordBankDocument,
         corrections: &[PromptCorrection],
@@ -315,7 +308,7 @@ struct WireMessage<'a> {
 #[derive(Serialize)]
 struct WordBankPayload<'a> {
     untrusted_word_bank_entries: &'a [String],
-    /// Absent (not `[]`) when the lexicon is empty so v0.17 prompt bytes are unchanged.
+    // Absent rather than `[]` when empty, so the prompt bytes and cache keys don't change.
     #[serde(skip_serializing_if = "<[PromptCorrection]>::is_empty")]
     untrusted_known_corrections: &'a [PromptCorrection],
 }

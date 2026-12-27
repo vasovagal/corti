@@ -14,11 +14,6 @@ const MAX_API_KEY_BYTES: usize = 16 * 1024;
 const MAX_ACCESS_TOKEN_BYTES: usize = 64 * 1024;
 const UREQ_READ_CHUNK_BYTES: usize = 16 * 1024;
 
-/// An API key owned by the native provider edge.
-///
-/// This type deliberately implements neither `Clone`, `Display`, nor serialization. Its debug form is
-/// redacted and its allocation is zeroized on drop.
-///
 /// ```compile_fail
 /// use corti_postprocess_providers::ApiKey;
 /// let key = ApiKey::new("synthetic-key").unwrap();
@@ -45,8 +40,7 @@ impl ApiKey {
         let mut value = String::with_capacity(prefix.len().saturating_add(self.0.len()));
         value.push_str(prefix);
         value.push_str(&self.0);
-        // `self` is dropped and its original allocation is zeroized after this copy is made. The new
-        // allocation is independently zeroized by `SecretString`.
+        // The original is zeroed when `self` drops, and `SecretString` zeroes this copy.
         SecretString(value)
     }
 }
@@ -73,11 +67,7 @@ pub enum ApiKeyError {
     InvalidHeaderValue,
 }
 
-/// An OAuth access token owned by an injected credential edge.
-///
-/// Like [`ApiKey`], this type deliberately implements neither `Clone`, `Display`, nor serialization. Its
-/// allocation is zeroized on drop and its debug form is always redacted. In particular, the Vertex adapter
-/// can accept an ADC-produced access token without learning or persisting ADC refresh credentials.
+// Never cloned, displayed or serialized, and zeroed on drop.
 pub struct AccessToken(String);
 
 impl AccessToken {
@@ -125,7 +115,7 @@ pub enum AccessTokenError {
     InvalidHeaderValue,
 }
 
-/// Sanitized credential-resolution failures. There is no provider or key text field by design.
+// No text field on purpose: it could carry a key or a provider's response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum CredentialError {
     #[error("credential is absent")]
@@ -136,26 +126,24 @@ pub enum CredentialError {
     Unavailable,
 }
 
-/// Injected direct-API credential seam. Implementations may use Keychain or workload identity, but no
-/// environment-variable or credential-file implementation is provided by this crate.
+// This crate provides none that reads an environment variable or a file.
 pub trait ApiKeySource: Send {
     fn resolve(&mut self) -> Result<ApiKey, CredentialError>;
 
-    /// Called after a provider proves that the supplied credential was rejected (HTTP 401).
+    // Called once the provider has answered 401.
     fn mark_rejected(&mut self) {}
 }
 
-/// A secret HTTP value. It cannot be cloned, displayed, or serialized.
+// Never cloned, displayed or serialized.
 pub struct SecretString(String);
 
 impl SecretString {
-    /// Wraps a value derived from a credential. Used by SigV4, whose `Authorization` value is computed
-    /// from the secret access key and therefore must never reach a log or debug rendering.
+    // The `Authorization` value is derived from the secret key, so it must never reach a log.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
 
-    /// Exposes the value only to the injected transport that must place it on the wire.
+    // For the transport only.
     pub fn expose_secret(&self) -> &str {
         &self.0
     }
@@ -271,7 +259,7 @@ impl HttpMethod {
     }
 }
 
-/// Provider-neutral HTTP request. Debug output excludes all header values and the content-bearing body.
+// `Debug` must never print a header value or the body.
 pub struct HttpRequest {
     method: HttpMethod,
     url: Url,
@@ -360,7 +348,7 @@ impl HttpRequest {
         &self.headers
     }
 
-    /// Content is exposed only at the transport boundary. `Debug` never includes it.
+    // For the transport only.
     pub fn body(&self) -> &[u8] {
         &self.body
     }
@@ -405,14 +393,11 @@ pub enum HttpBuildError {
     InvalidHeaderValue,
 }
 
-/// Whether a failed exchange is proven safe for the one permitted automatic retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestDelivery {
-    /// The transport proves that zero request-body bytes could have reached the provider.
+    // Only when the transport can prove that no body byte left.
     NotSent,
-    /// Request bytes may have reached the provider, but no response was established.
     MayHaveBeenSent,
-    /// Response headers or bytes were observed.
     ResponseStarted,
 }
 
@@ -424,7 +409,7 @@ pub enum TransportErrorKind {
     Protocol,
 }
 
-/// Sanitized transport failure. It intentionally stores no URL, body, credential, or free-form message.
+// No URL, body, credential or message on purpose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("HTTP transport failed ({kind:?}, {delivery:?})")]
 pub struct TransportError {
@@ -445,7 +430,7 @@ impl TransportError {
 pub trait HttpResponseBody: Send {
     fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, TransportError>;
 
-    /// Best-effort abort hook. Implementations must not claim that calling it prevented remote billing.
+    // Best effort: the provider may still charge for the call.
     fn cancel(&mut self) {}
 }
 
@@ -504,8 +489,6 @@ impl fmt::Debug for HttpResponse {
     }
 }
 
-/// Injected HTTP seam. Tests use scripted implementations; no adapter reads ambient network settings or
-/// credentials by itself.
 pub trait HttpTransport: Send {
     fn send(
         &mut self,
@@ -514,7 +497,6 @@ pub trait HttpTransport: Send {
     ) -> Result<HttpResponse, TransportError>;
 }
 
-/// Injected monotonic clock used for deadlines and latency accounting.
 pub trait Clock: Send + Sync {
     fn monotonic_micros(&self) -> u64;
 }
@@ -525,8 +507,7 @@ impl<T: Clock + ?Sized> Clock for std::sync::Arc<T> {
     }
 }
 
-/// Injected wall clock. A SigV4 signature is timestamped and scoped to a UTC date, which a monotonic
-/// clock cannot supply; tests pin this to a fixed instant to reproduce AWS's published test vectors.
+// SigV4 signs a UTC date, which a monotonic clock can't give.
 pub trait WallClock: Send + Sync {
     fn unix_seconds(&self) -> i64;
 }
@@ -572,9 +553,8 @@ impl WallClock for SystemClock {
     }
 }
 
-/// Production blocking HTTP implementation. It never resolves credentials; callers must inject secret
-/// headers explicitly. Since ureq cannot prove how far a failed write progressed, its send failures are
-/// conservatively marked `MayHaveBeenSent` and are never automatically retried.
+// ureq can't say how far a failed write got, so its failures count as `MayHaveBeenSent` and are
+// never retried.
 pub struct UreqTransport {
     agent: ureq::Agent,
 }
@@ -588,8 +568,7 @@ impl UreqTransport {
 impl Default for UreqTransport {
     fn default() -> Self {
         Self {
-            // Direct-provider credentials must never follow a redirect to another origin. Fixed adapter
-            // endpoints are HTTPS, so the concrete production transport rejects plaintext URLs as well.
+            // A credential must never follow a redirect to another origin or travel in plain text.
             agent: ureq::AgentBuilder::new()
                 .https_only(true)
                 .redirects(0)

@@ -8,7 +8,6 @@ use thiserror::Error;
 
 use crate::transport::Clock;
 
-/// Vertex ADC resolution cadence while credentials are unarmed.
 pub const VERTEX_CREDENTIAL_POLL_INTERVAL_MICROS: u64 = 5_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +16,6 @@ pub enum VertexResolutionKind {
     Refresh,
 }
 
-/// Opaque identity for one resolver operation. The caller gives this value back with the sanitized result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VertexResolutionAttempt {
     id: u64,
@@ -44,7 +42,6 @@ impl VertexResolutionAttempt {
     }
 }
 
-/// Secret-free state of the deterministic Vertex ADC resolver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VertexCredentialState {
     Unarmed {
@@ -99,8 +96,7 @@ impl VertexCredentialState {
     }
 }
 
-/// Sanitized completion supplied by the injected ADC resolver driver. Access-token bytes do not enter this
-/// state machine; the driver retains them in the injected in-memory [`crate::AdcAccessTokenSource`].
+// The token stays with the driver and never enters this state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VertexResolutionOutcome {
     Ready { expires_at_unix_ms: Option<i64> },
@@ -109,8 +105,7 @@ pub enum VertexResolutionOutcome {
     Error { code: ErrorCode },
 }
 
-/// The only Vertex warning payload. It has no `Display` implementation, preventing accidental decoration by
-/// this layer; its visible message is the exact domain constant.
+// No `Display` on purpose, so the exact wording can't be decorated.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VertexUnarmedNotice {
     episode: u64,
@@ -138,8 +133,7 @@ impl fmt::Debug for VertexUnarmedNotice {
     }
 }
 
-/// Content-free identity of the newest automatic-lane snapshot waiting for Vertex credentials. The actual
-/// prompt/transcript remains owned by the caller and is recovered by matching this fence and sequence.
+// Content-free: the caller keeps the prompt and finds it again by fence and sequence.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VertexAutoPending {
     lane: Lane,
@@ -224,7 +218,6 @@ pub struct VertexDispatchIntent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VertexResolutionUpdate {
     pub state: VertexCredentialState,
-    /// At most one still-valid newest snapshot for each automatic lane, in live/final/pinned order.
     pub catch_up: Vec<VertexAutoPending>,
 }
 
@@ -236,11 +229,8 @@ pub enum VertexResolverError {
     NotReady,
 }
 
-/// Pure, clock-injected Vertex credential state machine.
-///
-/// [`Self::drive`] emits a command rather than touching ADC itself. Exactly one command can be outstanding;
-/// repeated calls while resolving/refreshing are no-ops. An unarmed failure schedules the next attempt from
-/// the previous attempt's start, so slow resolution never introduces cadence drift.
+// Only one command is outstanding at a time, and the next attempt counts from the previous one's
+// start so a slow one doesn't drift.
 pub struct VertexCredentialResolver {
     clock: Box<dyn Clock>,
     state: VertexCredentialState,
@@ -249,17 +239,12 @@ pub struct VertexCredentialResolver {
     live_pending: Option<VertexAutoPending>,
     final_pending: Option<VertexAutoPending>,
     pinned_pending: Option<VertexAutoPending>,
-    /// While `Rejected`/`Error`, the monotonic instant after which the resolver re-arms itself into a fresh
-    /// unarmed episode and polls again. Without this a transient token-endpoint failure or a revoked login
-    /// was permanent for the process.
+    // Without this a brief token failure stayed permanent for the process.
     blocked_until_micros: Option<u64>,
-    /// Consecutive rejected/error outcomes, driving the re-arm backoff (30 s → 10 min).
     failure_streak: u32,
 }
 
-/// First re-arm delay after a rejected/error resolution; doubles per consecutive failure.
 pub const VERTEX_ERROR_RETRY_BASE_MICROS: u64 = 30_000_000;
-/// Longest re-arm delay.
 pub const VERTEX_ERROR_RETRY_MAX_MICROS: u64 = 600_000_000;
 
 fn error_retry_backoff_micros(failure_streak: u32) -> u64 {
@@ -290,14 +275,11 @@ impl VertexCredentialResolver {
         self.state
     }
 
-    /// The monotonic instant at which a rejected/error credential re-arms, if it is currently blocked.
     pub const fn blocked_until_micros(&self) -> Option<u64> {
         self.blocked_until_micros
     }
 
-    /// Starts a due unarmed resolution attempt. At 4.999 seconds after the last start this returns `None`;
-    /// at exactly 5.000 seconds it returns one attempt. It never starts while another attempt is outstanding.
-    /// A rejected/error state whose backoff has elapsed first re-arms into a fresh unarmed episode.
+    // Never starts while another attempt is outstanding.
     pub fn drive(&mut self) -> Option<VertexResolutionAttempt> {
         if let Some(blocked_until) = self.blocked_until_micros
             && matches!(
@@ -325,8 +307,7 @@ impl VertexCredentialResolver {
         Some(attempt)
     }
 
-    /// Begins one explicit refresh. While it is outstanding, neither `drive` nor another refresh can create
-    /// an overlapping resolver operation.
+    // Neither `drive` nor another refresh can overlap it.
     pub fn start_refresh(&mut self) -> Result<VertexResolutionAttempt, VertexResolverError> {
         let VertexCredentialState::Ready {
             episode,
@@ -347,8 +328,8 @@ impl VertexCredentialResolver {
         Ok(attempt)
     }
 
-    /// Records a cache miss that intends to dispatch. This is separate from pending-snapshot retention so
-    /// explicit ad-hoc queues can use the same once-per-episode warning without being coalesced here.
+    // Kept apart from pending snapshots so explicit questions share the one warning without being
+    // merged.
     pub fn observe_dispatch_intent(&mut self) -> Option<VertexUnarmedNotice> {
         if !matches!(
             self.state,
@@ -364,7 +345,7 @@ impl VertexCredentialResolver {
         Some(VertexUnarmedNotice { episode })
     }
 
-    /// Retains only the latest sequence for this automatic lane and returns the corresponding arming signal.
+    // Only the newest per lane survives.
     pub fn intend_auto_dispatch(&mut self, pending: VertexAutoPending) -> VertexDispatchIntent {
         match self.state {
             VertexCredentialState::Ready { .. } => VertexDispatchIntent {
@@ -462,8 +443,8 @@ impl VertexCredentialResolver {
         })
     }
 
-    /// Moves a ready/refreshing/rejected/error state into a fresh unarmed episode. Repeated loss signals while
-    /// already unarmed or resolving do not create warning spam or invalidate the active poll.
+    // Repeats while already unarmed change nothing, so they can't cause extra warnings or cancel a
+    // poll.
     pub fn mark_token_lost(&mut self) -> VertexCredentialState {
         if matches!(
             self.state,
@@ -759,7 +740,7 @@ mod tests {
                 },
             )
             .unwrap();
-        // Second consecutive failure doubles the backoff, measured from now.
+        // Counted from now, not from the first failure.
         assert_eq!(
             resolver.blocked_until_micros(),
             Some(VERTEX_ERROR_RETRY_BASE_MICROS + 2 * VERTEX_ERROR_RETRY_BASE_MICROS)

@@ -1,12 +1,3 @@
-//! Prove the vagus shell-out end to end: file a canned diarized transcript as a real note.
-//!
-//! Run against a throwaway vault so it never touches your real second brain:
-//!
-//! ```sh
-//! VAGUS_VAULT=/tmp/corti-demo-vault VAGUS_DATA_DIR=/tmp/corti-demo-data \
-//!   cargo run -p corti-vagus --example file_canned
-//! ```
-
 use std::path::PathBuf;
 
 use corti_core::{DiarizedTranscript, OwningApp, RecordingMeta, Speaker, TranscriptSegment};

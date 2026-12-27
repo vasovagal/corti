@@ -1,7 +1,3 @@
-//! The Anthropic Messages request body and streaming codec, shared by the direct API adapter and the
-//! Anthropic publisher on Vertex. The two differ only in how the model and version are addressed: direct
-//! names the model in the body, Vertex names it in the URL path and pins `anthropic_version` instead.
-
 use corti_postprocess::{
     ErrorCode, HostedRequest, NormalizedUsage, PostprocessError, ProviderCacheMode,
     ProviderEventKind, ProviderEventSink, RawUsage,
@@ -19,14 +15,11 @@ use crate::{
 
 pub(crate) const ANTHROPIC_VERTEX_API_VERSION: &str = "vertex-2023-10-16";
 
-/// Which endpoint the body is addressed to.
 pub(crate) enum AnthropicWire<'a> {
     Direct { region: Option<&'a str> },
     Vertex,
 }
 
-/// A stream failure in the codec's own terms. Each adapter module owns a private `ExecFailure` with these
-/// same three fields and converts on the way out.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WireFailure {
     pub code: ErrorCode,
@@ -106,9 +99,8 @@ pub(crate) struct AnthropicStreamState {
 }
 
 impl AnthropicStreamState {
-    /// `expect_model` rejects a response whose `message_start` names a different model. Vertex passes `None`:
-    /// the model is in the request path, and Vertex echoes the id it resolved to rather than the one asked
-    /// for (`claude-sonnet-4-5@20250929` comes back as `claude-sonnet-4-5-20250929`).
+    // `None` on Vertex, which echoes the id it resolved to (`claude-sonnet-4-5-20250929` for
+    // `claude-sonnet-4-5@20250929`).
     pub(crate) fn new(max_bytes: usize, expect_model: Option<&str>) -> Self {
         Self {
             text: TextCollector::new(max_bytes),
@@ -277,7 +269,7 @@ impl AnthropicStreamState {
                 });
             }
             "ping" => {}
-            // Anthropic documents that new event types may be added. Unknown events are ignored.
+            // Anthropic may add event types, so unknown ones are ignored.
             _ => {}
         }
         Ok(())

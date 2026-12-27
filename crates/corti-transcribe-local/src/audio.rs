@@ -1,23 +1,14 @@
-//! Read the 2-track WAV that `corti-capture` writes (ch0 = mic/me, ch1 = system-tap/them) and split it into
-//! per-channel mono `f32` buffers for the ONNX pipeline. Both 16-bit int and 32-bit float WAVs are accepted
-//! and normalized to `f32` (under ADR 0007 the 2-track capture is itself 32-bit float — the lossless AEC input).
-
 use std::path::Path;
 
 use crate::error::{LocalError, Result};
 
-/// One recording, split into its two mono tracks at the source sample rate.
 pub struct TwoTrack {
-    /// Near-end mic samples (ch0 → `Speaker::Me`).
     pub mic: Vec<f32>,
-    /// Far-end system-tap samples (ch1 → far-end speakers).
     pub them: Vec<f32>,
-    /// Source sample rate (typically 48 kHz); the engine resamples to 16 kHz as needed.
     pub sample_rate: i32,
 }
 
-/// Read a 16-bit-int or 32-bit-float WAV and deinterleave it. A 1-channel WAV (tap-only / webinar) is treated
-/// as the far-end track with an empty mic track.
+// One channel means a tap-only recording, which is the far end.
 pub fn read_two_track(path: &Path) -> Result<TwoTrack> {
     let mut reader = hound::WavReader::open(path).map_err(|source| LocalError::OpenWav {
         path: path.to_path_buf(),
@@ -26,9 +17,6 @@ pub fn read_two_track(path: &Path) -> Result<TwoTrack> {
     let spec = reader.spec();
     let sample_rate = spec.sample_rate as i32;
 
-    // Read interleaved samples as f32, tolerating Float (AEC-cleaned WAVs) and Int (raw capture / the
-    // tap-only "webinar" path that bypasses AEC). Mirrors corti-transcribe-aws::wav and
-    // corti-capture::write_clean_wav.
     let samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader
             .samples::<f32>()
@@ -81,8 +69,7 @@ mod tests {
         (a - b).abs() <= 1.0 / 32_768.0
     }
 
-    /// The raw capture format: a 2-channel **int16** WAV must decode and deinterleave (ch0 = mic, ch1 = tap),
-    /// normalized to f32 in [-1, 1]. This is the format the local backend previously rejected.
+    // The raw capture format.
     #[test]
     fn reads_two_channel_int16() {
         let path = std::env::temp_dir().join("corti-local-read-int16-2ch.wav");
@@ -94,7 +81,6 @@ mod tests {
         };
         {
             let mut w = hound::WavWriter::create(&path, spec).unwrap();
-            // Two frames: [me, them] = [16384, -16384], [32767, 0].
             for v in [16384i16, -16384, 32767, 0] {
                 w.write_sample(v).unwrap();
             }
@@ -114,8 +100,7 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// The webinar regression: a tap-only recording is a 1-channel **int16** WAV (AEC is skipped, so it
-    /// reaches the reader raw). It must decode as the far-end track with an empty mic track.
+    // A tap-only recording skips echo cancellation, so it arrives as int16.
     #[test]
     fn reads_mono_int16_webinar() {
         let path = std::env::temp_dir().join("corti-local-read-int16-mono.wav");
@@ -141,7 +126,6 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// No regression for the AEC-cleaned format: a 2-channel **float32** WAV still decodes.
     #[test]
     fn reads_two_channel_float() {
         let path = std::env::temp_dir().join("corti-local-read-f32-2ch.wav");

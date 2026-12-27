@@ -1,5 +1,3 @@
-//! Bounded mapping from native 16 kHz regions back to the channel's original input frames.
-
 use std::collections::VecDeque;
 use std::num::TryFromIntError;
 
@@ -7,7 +5,7 @@ use corti_transcribe::decode::InputSpan;
 
 const MAX_RATE_EPOCHS: usize = 256;
 
-/// The pinned native resampler stores LCM(rate,16000) in i32. A numeric rate range alone is unsafe.
+// Native holds this multiple in 32 bits, so checking the rate's range alone isn't safe.
 pub(crate) fn boundary_tick_frequency(rate: u32) -> Option<u32> {
     if !(8_000..=192_000).contains(&rate) {
         return None;
@@ -50,7 +48,6 @@ pub(crate) struct InputClock {
     epochs: VecDeque<RateEpoch>,
     extend_epoch: bool,
     overflowed: bool,
-    // Fixed-size proof of contiguous coverage; detailed rate/source mappings remain capped.
     evicted: Option<EvictedPrefix>,
     evicted_unextendable: bool,
 }
@@ -76,7 +73,7 @@ impl InputClock {
         })
     }
 
-    /// Returns true exactly when one detailed rate epoch is removed by the cap.
+    // True only when the cap removed a detailed epoch.
     pub(crate) fn map_input(&mut self, span: InputSpan, rate: u32, output_start: u64) -> bool {
         if rate == 0 {
             self.extend_epoch = false;
@@ -120,7 +117,7 @@ impl InputClock {
         }
         if let Some(prefix) = &mut self.evicted {
             if prefix.output_end != epoch.output_start || prefix.input_end != epoch.input_start {
-                // A forgotten hole can never be reclassified as harmless metadata loss.
+                // A forgotten hole can never later count as harmless.
                 self.evicted_unextendable = true;
                 return;
             }
@@ -146,9 +143,7 @@ impl InputClock {
         self.evicted_unextendable = false;
     }
 
-    /// Experimental rolling ownership: assign each canonical sample by its exact source left edge.
-    /// This projects an admitted source fence, not proof that resampling/VAD has delivered it yet.
-    /// The supported-rate bound belongs to this experiment, not the existing transcription APIs.
+    // Projects a fence that was admitted, and doesn't prove that the audio was delivered.
     pub(crate) fn canonical_fence(&self, input_cut: u64) -> Result<u64, MappingError> {
         if self.overflowed || input_cut > self.frames {
             return Err(MappingError::Invalid);
@@ -196,15 +191,13 @@ impl InputClock {
         }
     }
 
-    /// Admission precedes flushing the previous rate's resampler. During that flush the newest input
-    /// is counted in `frames` but does not have a rate epoch yet, so a future fence must keep waiting.
+    // The newest input has no rate yet while the previous rate is flushed, so a later fence has to
+    // wait.
     pub(crate) fn mapped_input_end(&self) -> Option<u64> {
         self.epochs.back().map(|epoch| epoch.input_end)
     }
 
-    /// Start rounds down, end rounds up; a native flush's ceil count clamps to actual input.
-    /// Known evicted coverage loses source metadata, not canonical timing. Every remaining sample
-    /// must still be covered; a hole, arithmetic error or out-of-range end is invalid even after eviction.
+    // Losing detail of old coverage is fine, but a hole or an end out of range is an error.
     pub(crate) fn input_span(&self, start: u64, end: u64) -> Result<InputSpan, MappingError> {
         if start >= end || self.overflowed {
             return Err(MappingError::Invalid);
@@ -274,8 +267,7 @@ impl InputClock {
     }
 }
 
-/// Exact fractional carry for skipped input. No per-push rounding, and checkpoint does not reset it.
-/// The reduced rational is bounded in size; unrepresentable rate combinations fail closed.
+// Never rounded per push or reset at a checkpoint; a rate that can't be represented fails.
 pub(crate) struct SkippedClock {
     numerator: u128,
     denominator: u128,
@@ -431,7 +423,6 @@ mod tests {
                     clock.end_epoch();
                 }
                 assert_eq!(clock.input_span(0, 260), Err(MappingError::Invalid));
-                // A later hole does not invalidate the already proved first evicted sample.
                 assert_eq!(clock.input_span(0, 1), Err(MappingError::EvictedHistory));
             }
         }
@@ -474,7 +465,7 @@ mod tests {
                 end_frame: 9
             })
         );
-        // Outward quality envelopes overlap; the two exact canonical ownership slices do not.
+        // The quality spans overlap, but the owned samples don't.
         assert_eq!(clock.canonical_fence(11), Ok(4));
     }
 

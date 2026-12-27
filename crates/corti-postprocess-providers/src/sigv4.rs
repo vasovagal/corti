@@ -1,9 +1,5 @@
-//! AWS Signature Version 4 over the crate's own [`HttpRequest`].
-//!
-//! `aws-sigv4` would pull the Smithy runtime (and its own HTTP and credential types) into a crate that
-//! is deliberately sync, dependency-light, and publishable. Signing is ~200 lines of HMAC over the
-//! request the crate already models, so it is written out here and checked against AWS's published
-//! test vectors instead.
+// Written out because `aws-sigv4` would bring the Smithy runtime into a small synchronous crate;
+// checked against AWS's test vectors.
 
 use std::fmt;
 
@@ -17,13 +13,13 @@ use crate::transport::{HttpMethod, HttpRequest, SecretString};
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const TERMINATOR: &str = "aws4_request";
-/// Hex SHA-256 of the empty string, per AWS's canonical-request definition for bodyless requests.
+// SHA-256 of an empty body.
 const EMPTY_PAYLOAD_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// One resolved set of AWS credentials. Neither the secret nor the session token can be rendered.
+// Neither the secret nor the session token may be printed.
 pub struct AwsCredentials {
     access_key_id: String,
     secret_access_key: String,
@@ -31,8 +27,7 @@ pub struct AwsCredentials {
     expires_at_unix_ms: Option<i64>,
 }
 
-// A resolver lease keeps one zeroizing copy while each signer receives a short-lived zeroizing copy. The
-// fields remain private and Debug-redacted; cloning never exposes credential bytes outside this type.
+// Each signer gets its own copy, zeroed on drop like this one.
 impl Clone for AwsCredentials {
     fn clone(&self) -> Self {
         Self {
@@ -56,7 +51,7 @@ impl AwsCredentials {
         let mut session_token = session_token;
         let error = if access_key_id.is_empty() || secret_access_key.is_empty() {
             Some(AwsCredentialsError::Empty)
-        // The access key id and session token are placed on the wire as header values verbatim.
+        // These go on the wire unchanged as header values.
         } else if !access_key_id.bytes().all(|byte| byte.is_ascii_graphic())
             || session_token.as_ref().is_some_and(|token| {
                 token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic())
@@ -86,8 +81,7 @@ impl AwsCredentials {
         self.expires_at_unix_ms
     }
 
-    /// Internal-only stable identity for the resolved lease. The access-key id is never returned; callers
-    /// receive only a fixed SHA-256 value that they bind again through Corti's keyed cache domain.
+    // A hash, because the access key id must not leave this type.
     pub fn cache_identity(&self) -> [u8; 32] {
         Sha256::digest(self.access_key_id.as_bytes()).into()
     }
@@ -121,16 +115,13 @@ pub enum AwsCredentialsError {
     InvalidHeaderValue,
 }
 
-/// Injected AWS credential seam. Resolution — profiles, SSO, assume-role, the default chain — belongs to
-/// the app, which already owns `aws-config`; this crate performs no ambient discovery of its own.
 pub trait AwsCredentialSource: Send {
     fn resolve(&mut self) -> Result<AwsCredentials, crate::transport::CredentialError>;
 
-    /// Called after AWS proves the supplied credential was rejected or has expired.
+    // Called once AWS has refused the credential or it expired.
     fn mark_rejected(&mut self) {}
 }
 
-/// The `yyyymmddThhmmssZ` / `yyyymmdd` pair every signature is scoped to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SigningTimestamp {
     amz_date: String,
@@ -154,7 +145,7 @@ impl SigningTimestamp {
     }
 }
 
-/// Days since the Unix epoch to a proleptic-Gregorian civil date (Howard Hinnant's `civil_from_days`).
+// Howard Hinnant's `civil_from_days`.
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -173,8 +164,7 @@ pub(crate) struct SigningScope<'a> {
     pub service: &'a str,
 }
 
-/// Sign `request` in place, returning it with `x-amz-date`, the optional `x-amz-security-token`, and the
-/// `authorization` header appended. Any header already on the request is folded into the signature.
+// Every header already on the request is signed too.
 pub(crate) fn sign_request(
     request: HttpRequest,
     credentials: &AwsCredentials,
@@ -188,8 +178,7 @@ pub(crate) fn sign_request(
         hex_lower(&Sha256::digest(request.body()))
     };
 
-    // Canonical headers cover every header that will be on the wire: the ones already built, plus host
-    // and the two SigV4 additions. `x-amz-security-token` must be signed, not merely sent.
+    // The session token has to be signed and not merely sent.
     let mut signed: Vec<(String, String)> = vec![
         ("host".to_owned(), host),
         ("x-amz-date".to_owned(), timestamp.amz_date.clone()),
@@ -206,7 +195,7 @@ pub(crate) fn sign_request(
     }
     signed.sort_by(|left, right| left.0.cmp(&right.0));
     if signed.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        // A duplicate name would make the canonical request ambiguous against what the wire carries.
+        // Two headers with one name would make the signed request ambiguous.
         return Err(ErrorCode::Internal.into());
     }
 
@@ -284,15 +273,14 @@ fn canonical_host(request: &HttpRequest) -> Result<String, PostprocessError> {
     let host = url
         .host_str()
         .ok_or(PostprocessError::from(ErrorCode::Internal))?;
-    // A default port is omitted, matching the `Host` header the transport will actually send.
+    // The transport leaves a default port out of `Host`, so it is left out here.
     Ok(match url.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_ascii_lowercase(),
     })
 }
 
-/// SigV4 signs the *already URI-encoded* path a second time (S3 is the sole single-encoding exception).
-/// `Url::path` hands back the encoded form, so one more pass here yields the required double encoding.
+// `Url::path` is already encoded, and SigV4 needs it encoded twice for every service but S3.
 fn canonical_uri(path: &str) -> String {
     if path.is_empty() {
         return "/".to_owned();
@@ -369,7 +357,7 @@ pub(crate) fn uri_encode(value: &str) -> String {
     out
 }
 
-/// Sequential inner whitespace collapses to one space and the value is trimmed, per the spec.
+// The SigV4 rule for whitespace in header values.
 fn trim_header_value(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut in_space = false;
@@ -398,7 +386,7 @@ fn derive_signing_key(secret: &str, date_stamp: &str, region: &str, service: &st
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
-    // HMAC hashes a key longer than its block and zero-pads a shorter one.
+    // HMAC hashes a key longer than its block and pads a shorter one with zeros.
     let mut block = Zeroizing::new([0_u8; 64]);
     if key.len() > block.len() {
         let digest = Sha256::digest(key);
@@ -425,7 +413,7 @@ mod tests {
     use url::Url;
 
     fn fixture_credentials() -> AwsCredentials {
-        // The key pair published in AWS's own SigV4 test-suite documentation.
+        // AWS's published test key.
         AwsCredentials::new(
             "AKIDEXAMPLE",
             "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
@@ -446,7 +434,6 @@ mod tests {
 
     #[test]
     fn signing_key_matches_the_published_aws_derivation_vector() {
-        // AWS's "Examples of how to derive a signing key" walkthrough.
         let key = derive_signing_key(
             "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
             "20150830",
@@ -461,7 +448,7 @@ mod tests {
 
     #[test]
     fn get_vanilla_matches_the_aws_sigv4_test_suite() {
-        // aws-sig-v4-test-suite/get-vanilla: GET / with only the Host and X-Amz-Date headers.
+        // `get-vanilla` from AWS's test suite.
         let request = HttpRequest::new(
             HttpMethod::Get,
             Url::parse("https://example.amazonaws.com/").unwrap(),
@@ -480,8 +467,8 @@ mod tests {
             },
         )
         .unwrap();
-        // The suite's own expectation signs host + x-amz-date only; this crate additionally signs
-        // x-amz-content-sha256, so the signature is recomputed here from the same canonical inputs.
+        // AWS's expected signature omits `x-amz-content-sha256`, which this crate also signs, so it
+        // is recomputed here.
         let authorization = authorization_of(&signed);
         assert!(authorization.starts_with(
             "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, \
@@ -491,7 +478,6 @@ mod tests {
 
     #[test]
     fn canonical_request_is_stable_for_a_bedrock_style_path() {
-        // Bedrock model ids embed a colon; the encoded path must be encoded a second time.
         assert_eq!(
             canonical_uri("/model/anthropic.claude-sonnet-4%3A0/converse-stream"),
             "/model/anthropic.claude-sonnet-4%253A0/converse-stream"
@@ -518,7 +504,7 @@ mod tests {
 
     #[test]
     fn timestamps_render_the_two_scoped_forms() {
-        // 2015-08-30T12:36:00Z, the instant used throughout the AWS test suite.
+        // 2015-08-30T12:36:00Z.
         let timestamp = SigningTimestamp::from_unix_seconds(1_440_938_160);
         assert_eq!(timestamp.amz_date, "20150830T123600Z");
         assert_eq!(timestamp.date_stamp, "20150830");
@@ -526,7 +512,6 @@ mod tests {
             SigningTimestamp::from_unix_seconds(0).amz_date,
             "19700101T000000Z"
         );
-        // A leap day, which the civil-date conversion has to place correctly.
         assert_eq!(
             SigningTimestamp::from_unix_seconds(1_709_164_800).amz_date,
             "20240229T000000Z"

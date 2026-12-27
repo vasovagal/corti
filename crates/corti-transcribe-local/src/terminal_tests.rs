@@ -1,4 +1,3 @@
-//! EOF processing-coverage oracle. Original false-completion REDs remain archived unchanged.
 use super::*;
 use crate::live::terminal::PINNED_GUARD;
 
@@ -545,7 +544,7 @@ fn terminal_known_evicted_mapping_stays_metadata_but_source_holes_refuse() {
 
 #[test]
 fn terminal_legacy_signed_headroom_is_checked_before_any_synthetic_accept() {
-    // Inject the scalar edge, without allocating or sending billions of samples to the fake/native.
+    // Sets the counter directly instead of sending billions of samples.
     let mut f = fixture(true);
     f.live.boundary = None;
     let native = i32::MAX as u64 - 576 - PINNED_GUARD as u64 + 1;

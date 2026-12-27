@@ -1,9 +1,3 @@
-//! Shared domain types for corti, with no platform dependencies.
-//!
-//! Every other crate in the workspace depends on this one; it deliberately pulls in nothing
-//! macOS-specific so the heavy crates (`corti-coreaudio`, `corti-capture`, the transcription backends)
-//! stay decoupled and free of cycles.
-
 pub mod activity;
 mod app;
 pub mod capture_accounting;

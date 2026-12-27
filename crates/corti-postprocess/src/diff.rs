@@ -27,7 +27,6 @@ impl TextDiff {
             .any(|span| !matches!(span, DiffSpan::Equal(_)))
     }
 
-    /// Reconstruct the exact old input; useful for asserting that no code point was lost.
     pub fn old_text(&self) -> String {
         let mut text = String::new();
         for span in &self.spans {
@@ -40,7 +39,6 @@ impl TextDiff {
         text
     }
 
-    /// Reconstruct the exact new input; applying a diff never needs access to provider/runtime state.
     pub fn new_text(&self) -> String {
         let mut text = String::new();
         for span in &self.spans {
@@ -60,7 +58,6 @@ pub enum DiffError {
     TooLarge,
 }
 
-/// Unicode-aware deterministic diff with a bounded in-memory LCS table.
 pub fn diff(old: &str, new: &str) -> Result<TextDiff, DiffError> {
     diff_with_limit(old, new, DEFAULT_MAX_MATRIX_CELLS)
 }
@@ -101,7 +98,7 @@ pub fn diff_with_limit(
         }
     }
 
-    // On an LCS tie, delete first. This one rule makes ambiguous diffs stable across runs/platforms.
+    // Deleting first on a tie keeps an ambiguous diff the same on every run.
     let mut operations = Vec::with_capacity(old_tokens.len() + new_tokens.len());
     let (mut old_index, mut new_index) = (0, 0);
     while old_index < old_tokens.len() || new_index < new_tokens.len() {
@@ -140,7 +137,7 @@ fn tokenize(text: &str) -> Vec<&str> {
         {
             tokens.push(boundary);
         } else {
-            // Punctuation, symbols, and emoji are compared at extended-grapheme granularity.
+            // Punctuation, symbols and emoji compare as whole graphemes.
             tokens.extend(boundary.graphemes(true));
         }
     }
