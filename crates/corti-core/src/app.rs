@@ -1,22 +1,12 @@
-//! The app that owns the microphone during a recording.
-//!
-//! corti attributes a recording to whichever process grabbed the mic (best-effort). We carry the macOS
-//! bundle identifier and resolve a friendly display name for known conferencing apps; anything unknown
-//! falls back to a humanized form of the bundle id (or "Unknown app" when we couldn't attribute at all).
-
 use serde::{Deserialize, Serialize};
 
-/// The application that held the microphone for a recording.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwningApp {
-    /// macOS bundle identifier, e.g. `us.zoom.xos`. `None` when attribution failed entirely.
     pub bundle_id: Option<String>,
-    /// Friendly display name, e.g. `Zoom`. Always populated (falls back to a humanized bundle id).
     pub name: String,
 }
 
 impl OwningApp {
-    /// Build from a bundle id, mapping known conferencing apps to a friendly name and humanizing the rest.
     pub fn from_bundle_id(bundle_id: impl Into<String>) -> Self {
         let bundle_id = bundle_id.into();
         let name = friendly_name(&bundle_id).unwrap_or_else(|| humanize(&bundle_id));
@@ -26,7 +16,6 @@ impl OwningApp {
         }
     }
 
-    /// Attribution failed — we know the mic is in use but not by whom.
     pub fn unknown() -> Self {
         Self {
             bundle_id: None,
@@ -35,18 +24,14 @@ impl OwningApp {
     }
 }
 
-/// Whether a bundle id is a recognized conferencing/communication app (vs. a random or system process).
-/// Used by attribution to prefer the real meeting app over system audio helpers (`com.apple.CoreSpeech`,
-/// etc.) when several processes hold the mic at once.
+// Lets attribution prefer the meeting app over audio helpers such as `com.apple.CoreSpeech` when
+// several processes hold the mic.
 pub fn is_known_conferencing_app(bundle_id: &str) -> bool {
     friendly_name(bundle_id).is_some()
 }
 
-/// Known apps, matched by bundle-id prefix. Electron/Chromium apps (Slack, Discord, Chrome, Teams) open
-/// the mic from a *helper* process whose bundle id is the base id plus a suffix
-/// (`com.tinyspeck.slackmacgap.helper (Renderer)`), so we match `base` or anything under `base.`.
-///
-/// Order matters: more specific ids first (Chrome Canary before Chrome).
+// Electron and Chromium apps open the mic from `<base>.helper…`, so a prefix matches; specific ids
+// go first (Chrome Canary before Chrome).
 const KNOWN_APPS: &[(&str, &str)] = &[
     ("us.zoom.xos", "Zoom"),
     ("com.tinyspeck.slackmacgap", "Slack"),
@@ -61,8 +46,6 @@ const KNOWN_APPS: &[(&str, &str)] = &[
     ("com.cisco.webexmeetingsapp", "Webex"),
 ];
 
-/// Friendly name for a known conferencing/communication app, if recognized (matched by prefix so helper
-/// processes resolve to their parent app).
 fn friendly_name(bundle_id: &str) -> Option<String> {
     KNOWN_APPS
         .iter()
@@ -70,8 +53,6 @@ fn friendly_name(bundle_id: &str) -> Option<String> {
         .map(|(_, name)| name.to_string())
 }
 
-/// Turn an unrecognized bundle id into a readable name: take the last dot-segment and title-case it.
-/// `com.acme.SuperPhone` → `SuperPhone`; `org.example.cool-app` → `Cool App`.
 fn humanize(bundle_id: &str) -> String {
     let last = bundle_id.rsplit('.').next().unwrap_or(bundle_id);
     if last.is_empty() {
@@ -106,7 +87,6 @@ mod tests {
 
     #[test]
     fn electron_helper_ids_resolve_to_parent_app() {
-        // The real id seen in a live Slack huddle.
         assert_eq!(
             OwningApp::from_bundle_id("com.tinyspeck.slackmacgap.helper").name,
             "Slack"

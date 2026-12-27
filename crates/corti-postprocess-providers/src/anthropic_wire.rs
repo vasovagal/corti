@@ -1,7 +1,3 @@
-//! The Anthropic Messages request body and streaming codec, shared by the direct API adapter and the
-//! Anthropic publisher on Vertex. The two differ only in how the model and version are addressed: direct
-//! names the model in the body, Vertex names it in the URL path and pins `anthropic_version` instead.
-
 use corti_postprocess::{
     ErrorCode, HostedRequest, NormalizedUsage, PostprocessError, ProviderCacheMode,
     ProviderEventKind, ProviderEventSink, RawUsage,
@@ -9,6 +5,7 @@ use corti_postprocess::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::cause::coded;
 use crate::{
     common::{TextCollector, emit, json_bytes},
     schema::output_schema,
@@ -18,14 +15,11 @@ use crate::{
 
 pub(crate) const ANTHROPIC_VERTEX_API_VERSION: &str = "vertex-2023-10-16";
 
-/// Which endpoint the body is addressed to.
 pub(crate) enum AnthropicWire<'a> {
     Direct { region: Option<&'a str> },
     Vertex,
 }
 
-/// A stream failure in the codec's own terms. Each adapter module owns a private `ExecFailure` with these
-/// same three fields and converts on the way out.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WireFailure {
     pub code: ErrorCode,
@@ -105,9 +99,8 @@ pub(crate) struct AnthropicStreamState {
 }
 
 impl AnthropicStreamState {
-    /// `expect_model` rejects a response whose `message_start` names a different model. Vertex passes `None`:
-    /// the model is in the request path, and Vertex echoes the id it resolved to rather than the one asked
-    /// for (`claude-sonnet-4-5@20250929` comes back as `claude-sonnet-4-5-20250929`).
+    // `None` on Vertex, which echoes the id it resolved to (`claude-sonnet-4-5-20250929` for
+    // `claude-sonnet-4-5@20250929`).
     pub(crate) fn new(max_bytes: usize, expect_model: Option<&str>) -> Self {
         Self {
             text: TextCollector::new(max_bytes),
@@ -131,7 +124,7 @@ impl AnthropicStreamState {
         clock: &dyn Clock,
     ) -> Result<(), WireFailure> {
         let envelope: AnthropicEnvelope = serde_json::from_str(&event.data)
-            .map_err(|_| WireFailure::new(ErrorCode::MalformedOutput, true))?;
+            .map_err(|error| WireFailure::new(coded(&error, ErrorCode::MalformedOutput), true))?;
         if event
             .event
             .as_deref()
@@ -147,8 +140,10 @@ impl AnthropicStreamState {
                 if self.started {
                     return Err(WireFailure::new(ErrorCode::MalformedOutput, true));
                 }
-                let payload: AnthropicMessageStart = serde_json::from_str(&event.data)
-                    .map_err(|_| WireFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: AnthropicMessageStart =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        WireFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if self
                     .expect_model
                     .as_ref()
@@ -174,8 +169,10 @@ impl AnthropicStreamState {
                 if !self.started || self.open_text_index.is_some() || self.text_block_seen {
                     return Err(WireFailure::new(ErrorCode::MalformedOutput, true));
                 }
-                let payload: AnthropicBlockStart = serde_json::from_str(&event.data)
-                    .map_err(|_| WireFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: AnthropicBlockStart =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        WireFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if payload.content_block.kind != "text" {
                     return Err(WireFailure::new(ErrorCode::MalformedOutput, true));
                 }
@@ -186,8 +183,10 @@ impl AnthropicStreamState {
                     .map_err(|error| WireFailure::new(error.code, true))?;
             }
             "content_block_delta" => {
-                let payload: AnthropicBlockDelta = serde_json::from_str(&event.data)
-                    .map_err(|_| WireFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: AnthropicBlockDelta =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        WireFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if self.open_text_index != Some(payload.index) || payload.delta.kind != "text_delta"
                 {
                     return Err(WireFailure::new(ErrorCode::MalformedOutput, true));
@@ -197,8 +196,10 @@ impl AnthropicStreamState {
                     .map_err(|error| WireFailure::new(error.code, true))?;
             }
             "content_block_stop" => {
-                let payload: AnthropicBlockStop = serde_json::from_str(&event.data)
-                    .map_err(|_| WireFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: AnthropicBlockStop =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        WireFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if self.open_text_index != Some(payload.index) {
                     return Err(WireFailure::new(ErrorCode::MalformedOutput, true));
                 }
@@ -208,8 +209,10 @@ impl AnthropicStreamState {
                 if !self.started || self.open_text_index.is_some() {
                     return Err(WireFailure::new(ErrorCode::MalformedOutput, true));
                 }
-                let payload: AnthropicMessageDelta = serde_json::from_str(&event.data)
-                    .map_err(|_| WireFailure::new(ErrorCode::MalformedOutput, true))?;
+                let payload: AnthropicMessageDelta =
+                    serde_json::from_str(&event.data).map_err(|error| {
+                        WireFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if let Some(reason) = payload.delta.stop_reason {
                     if self
                         .stop_reason
@@ -258,7 +261,7 @@ impl AnthropicStreamState {
             }
             "error" => {
                 let payload: AnthropicErrorEvent = serde_json::from_str(&event.data)
-                    .map_err(|_| WireFailure::new(ErrorCode::Provider, true))?;
+                    .map_err(|error| WireFailure::new(coded(&error, ErrorCode::Provider), true))?;
                 return Err(WireFailure {
                     code: anthropic_error_code(&payload.error.kind),
                     usage: self.usage.normalized(false).ok(),
@@ -266,7 +269,7 @@ impl AnthropicStreamState {
                 });
             }
             "ping" => {}
-            // Anthropic documents that new event types may be added. Unknown events are ignored.
+            // Anthropic may add event types, so unknown ones are ignored.
             _ => {}
         }
         Ok(())
@@ -319,7 +322,7 @@ impl AnthropicUsageValues {
             reasoning_tokens: self.reasoning_tokens,
             usage_complete: complete,
         })
-        .map_err(|_| ErrorCode::MalformedOutput)
+        .map_err(|error| coded(&error, ErrorCode::MalformedOutput))
     }
 }
 

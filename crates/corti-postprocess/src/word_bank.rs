@@ -10,6 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::{DigestKey, KeyedFingerprint};
 
 pub const WORD_BANK_SCHEMA: u32 = 1;
+const EMPTY_CONTENT_DIGEST: &str = "Z4gqmNQztLGLII66RQKRqaKjjYE__bK2jNUIJqoNwK8";
 pub const MAX_WORD_BANK_ENTRY_SCALARS: usize = 128;
 pub const MAX_WORD_BANK_ENTRIES: usize = 5_000;
 pub const MAX_WORD_BANK_BYTES: usize = 256 * 1024;
@@ -38,18 +39,17 @@ pub enum WordBankError {
     EntryNotFound,
     #[error("edited entry conflicts with another case-fold-equivalent entry")]
     DuplicateEdit,
-    #[error("canonical word-bank serialization failed")]
-    Serialization,
+    #[error("canonical word-bank serialization failed: {0:?}")]
+    Serialization(serde_json::error::Category),
 }
 
-/// Normalize one display spelling using the authoritative word-bank rules.
 pub fn normalize_word_bank_entry(entry: &str) -> Result<String, WordBankError> {
     let nfc: String = entry.nfc().collect();
     for ch in nfc.chars() {
         if is_bidi_control(ch) {
             return Err(WordBankError::BidiControl);
         }
-        // Newlines, tabs, NUL, and other controls are rejected rather than hidden by whitespace collapse.
+        // Refused rather than hidden by collapsing whitespace.
         if ch.is_control() {
             return Err(WordBankError::ControlCharacter);
         }
@@ -75,7 +75,7 @@ pub fn normalize_word_bank_entry(entry: &str) -> Result<String, WordBankError> {
     if normalized.chars().count() > MAX_WORD_BANK_ENTRY_SCALARS {
         return Err(WordBankError::EntryTooLong);
     }
-    // Whitespace replacement cannot normally disturb NFC, but normalizing again makes that invariant explicit.
+    // Replacing whitespace shouldn't disturb the normal form; doing it again makes that certain.
     Ok(normalized.nfc().collect())
 }
 
@@ -94,9 +94,6 @@ fn folded_key(display: &str) -> String {
     display.case_fold().collect::<String>().nfc().collect()
 }
 
-/// Canonical, deterministically ordered spelling bank.
-///
-/// Fields are private so every instance satisfies normalization, deduplication, digest, and size invariants.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WordBankDocument {
     schema: u32,
@@ -124,8 +121,12 @@ impl Default for WordBankDocument {
 
 impl WordBankDocument {
     pub fn empty() -> Self {
-        // Serialization of a fixed, in-memory struct cannot fail.
-        Self::from_entries(0, std::iter::empty::<&str>()).expect("empty word bank is valid")
+        Self {
+            schema: WORD_BANK_SCHEMA,
+            revision: 0,
+            entries: Vec::new(),
+            content_digest: EMPTY_CONTENT_DIGEST.to_owned(),
+        }
     }
 
     pub fn from_entries<I, S>(revision: u64, entries: I) -> Result<Self, WordBankError>
@@ -153,12 +154,11 @@ impl WordBankDocument {
         &self.content_digest
     }
 
-    /// Canonical JSON in fixed field order: schema, revision, entries, content_digest.
     pub fn canonical_json(&self) -> Result<Vec<u8>, WordBankError> {
-        serde_json::to_vec(self).map_err(|_| WordBankError::Serialization)
+        serde_json::to_vec(self).map_err(|error| WordBankError::Serialization(error.classify()))
     }
 
-    /// HMAC-derived external fingerprint. The raw content digest is intentionally not returned here.
+    // Never expose the raw content digest, which could be tested against a dictionary.
     pub fn external_fingerprint(&self, key: &DigestKey) -> Result<KeyedFingerprint, WordBankError> {
         Ok(KeyedFingerprint::derive(
             key,
@@ -167,8 +167,7 @@ impl WordBankDocument {
         ))
     }
 
-    /// Replace the desired set while preserving an existing display spelling for each folded key.
-    /// Use [`Self::edit`] for an explicit spelling change.
+    // Keeps an existing spelling for each folded key; only `edit` changes one.
     pub fn replace<I, S>(&self, desired: I) -> Result<Self, WordBankError>
     where
         I: IntoIterator<Item = S>,
@@ -192,14 +191,12 @@ impl WordBankDocument {
         self.updated(preserved)
     }
 
-    /// Add entries, retaining existing display spellings for case-fold-equivalent input.
     pub fn add<I, S>(&self, additions: I) -> Result<Self, WordBankError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        // Canonicalize additions independently so multiple new display variants cannot make insertion
-        // order affect the selected spelling. Existing document spellings still win below.
+        // Canonicalized on their own first, so the order of insertion can't decide the spelling.
         let additions = canonicalize(additions)?;
         let mut by_fold: BTreeMap<String, String> = self
             .entries
@@ -217,7 +214,6 @@ impl WordBankDocument {
         self.updated(entries)
     }
 
-    /// Explicitly change one display spelling. The lookup is Unicode case-folded.
     pub fn edit(&self, existing: &str, replacement: &str) -> Result<Self, WordBankError> {
         let existing = normalize_word_bank_entry(existing)?;
         let old_key = folded_key(&existing);
@@ -297,8 +293,7 @@ where
     let mut by_fold = BTreeMap::<String, String>::new();
     for entry in entries {
         let display = normalize_word_bank_entry(entry.as_ref())?;
-        // With no pre-existing document spelling, choose the lowest UTF-8 display bytes for a folded key.
-        // This deterministic tie-break keeps bulk-paste/insertion order out of cache identity.
+        // The lowest bytes win, which keeps paste order out of the cache identity.
         by_fold
             .entry(folded_key(&display))
             .and_modify(|existing| {
@@ -338,7 +333,7 @@ fn canonical_content_json(entries: &[String]) -> Result<Vec<u8>, WordBankError> 
         schema: WORD_BANK_SCHEMA,
         entries,
     })
-    .map_err(|_| WordBankError::Serialization)
+    .map_err(|error| WordBankError::Serialization(error.classify()))
 }
 
 fn digest_entries(entries: &[String]) -> Result<String, WordBankError> {
@@ -389,6 +384,14 @@ impl<'de> Deserialize<'de> for WordBankDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_empty_bank_is_the_one_its_own_constructor_builds() {
+        assert_eq!(
+            WordBankDocument::empty(),
+            WordBankDocument::from_entries(0, std::iter::empty::<&str>()).unwrap()
+        );
+    }
 
     #[test]
     fn normalization_is_nfc_trimmed_and_unicode_whitespace_collapsed() {

@@ -1,4 +1,4 @@
-//! Shared-path boundary tests; pinned timing fake copied from the immutable C fixture, not model inference.
+// The timing is a fake copied from the pinned C fixture, not a model.
 #[path = "terminal_tests.rs"]
 mod terminal_tests;
 use super::*;
@@ -26,14 +26,13 @@ struct Probe {
     pending_voiced_erased: usize,
 }
 
-/// Pinned Silero IsSpeech timing with probability 1 for a nonzero window and 0 otherwise.
 #[derive(Default)]
 struct ModelTiming {
     current: usize,
     temp_start: usize,
     temp_end: usize,
     triggered: bool,
-    /// Samples after a state reset before the model can report speech (real Silero needs context).
+    // The real detector needs context after a reset too.
     warmup: usize,
 }
 
@@ -331,12 +330,12 @@ fn fixture_with_limits(native_timing: bool, configured_limits: BoundaryLimits) -
     };
     let mut live = LiveTranscriber::with_parts(
         Arc::new(Decoder {
-            attempts: attempts.clone(),
-            statuses: statuses.clone(),
+            attempts: Arc::clone(&attempts),
+            statuses: Arc::clone(&statuses),
         }),
         Box::new(Counted {
             inner,
-            calls: calls.clone(),
+            calls: Arc::clone(&calls),
         }),
     );
     live.enable_boundaries(configured_limits).unwrap();
@@ -371,8 +370,7 @@ impl RegionDecoder for AmplitudeDecoder {
             while end < pcm.len() && pcm[end] == pcm[first] {
                 end += 1;
             }
-            // The immutable paused-sentence control rejects a truncated 0.1-second symbol.
-            // Distinct occurrences of a repeated ID remain distinct sample spans.
+            // A repeated id is a separate occurrence, and a truncated one is refused.
             if (1..=LABELS.len()).contains(&id) && end - first >= WORD_SAMPLES {
                 result.words.push(Word {
                     text: LABELS[id - 1].into(),
@@ -392,8 +390,8 @@ impl RegionDecoder for AmplitudeDecoder {
 fn amplitude_fixture() -> Fixture {
     let mut f = fixture(true);
     f.live.rec = Arc::new(AmplitudeDecoder(Decoder {
-        attempts: f.attempts.clone(),
-        statuses: f.statuses.clone(),
+        attempts: Arc::clone(&f.attempts),
+        statuses: Arc::clone(&f.statuses),
     }));
     f
 }
@@ -426,7 +424,6 @@ fn common_interval_phase_sweep_preserves_whole_regions_and_repeated_ids() {
             mic_pcm.resize(length, 0.0);
             tap_pcm.resize(length, 0.0);
             let pcm = [mic_pcm, tap_pcm];
-            // Established source origins give the two native epochs their original unequal phases.
             let origins = [13, 311];
             let mut channels = [amplitude_fixture(), amplitude_fixture()];
             let mut uncut = [amplitude_fixture(), amplitude_fixture()];
@@ -628,15 +625,13 @@ fn forced_boundary_holds_suffix_until_old_poll_ack_and_preserves_nonhop_pcm() {
 
 #[test]
 fn forced_reset_decodes_speech_from_the_cut_despite_vad_warmup() {
-    // After a reset the VAD needs context before it reports speech. Without a warm replay the
-    // speech just after a forced cut fell into no region and was never decoded.
     let mut f = fixture(true);
     let probe = Arc::new(Mutex::new(Probe::default()));
     let mut segmenter = PendingSegmenter::new(probe);
     segmenter.model.warmup = 8_000;
     f.live.vad = Box::new(Counted {
         inner: Box::new(segmenter),
-        calls: f.calls.clone(),
+        calls: Arc::clone(&f.calls),
     });
     let silence = 16_000;
     let cut = silence + 33_190;
@@ -1007,7 +1002,6 @@ fn natural_boundary_matches_uncut_native_call_pcm_word_and_report_streams() {
 #[test]
 fn repeated_forced_boundaries_bound_replay_and_native_epoch_without_source_reset() {
     let mut f = fixture(false);
-    // A forced reset replays at most the settlement plus the warm-up context.
     f.live.boundary.as_mut().unwrap().limits.max_epoch_samples = 16_000 + REPLAY_CONTEXT;
     f.live
         .boundary
@@ -1310,7 +1304,6 @@ fn natural_maintenance_replays_only_the_retained_future_guard_at_unchanged_histo
         let cut = snapshot.first;
         let state = f.live.boundary.as_ref().unwrap();
         let accepted = state.accepted_end;
-        // The replay starts on the VAD window grid at or before the certified future-start bound.
         let replay_start = (accepted - ACCEPTED_GUARD) / VAD_WINDOW as u64 * VAD_WINDOW as u64;
         assert!(f.live.input_clock.canonical_fence(cut).unwrap() < replay_start);
         assert!(replay_start >= state.last_attempt_end);
@@ -1352,7 +1345,7 @@ fn natural_maintenance_replays_only_the_retained_future_guard_at_unchanged_histo
                 .iter()
                 .map(|call| match call {
                     Call::Accept(count) => *count as u64,
-                    _ => 0,
+                    Call::Flush | Call::Reset => 0,
                 })
                 .sum::<u64>(),
             accepted - replay_start
@@ -1424,8 +1417,6 @@ fn ordinary_policy_boundaries_have_epoch_headroom_through_repeated_natural_and_f
             .unwrap()
             .rolling_capacity(0, 377, 377, policy.maximum_owned_frames())
             .unwrap();
-        // The tightest legal epoch for each kind: natural maintenance never replays the forced
-        // warm-up pre-roll, so it arms at every ordinary boundary without that reserve.
         let epoch_limit =
             capacity.minimum_epoch_samples - if voiced { 0 } else { FORCED_REPLAY_PREROLL };
         let mut f = fixture_with_limits(
@@ -1513,7 +1504,10 @@ fn ordinary_policy_boundaries_have_epoch_headroom_through_repeated_natural_and_f
                                 );
                                 break;
                             }
-                            other => panic!("ordinary maintenance failed: {other:?}"),
+                            other @ (BoundaryProgress::TerminalUnsettled(_)
+                            | BoundaryProgress::Ended) => {
+                                panic!("ordinary maintenance failed: {other:?}")
+                            }
                         }
                     }
                     completed += 1;
@@ -1556,8 +1550,8 @@ fn ordinary_policy_boundaries_have_epoch_headroom_through_repeated_natural_and_f
 
 #[test]
 fn no_aec_short_window_capacity_matches_independent_matrix_pins() {
-    // Frozen Python/native matrix pins, independently calculated from the pinned f32 filter.
-    // Q is a four-second nominal window plus the unchanged 22-second deferral.
+    // Calculated separately from the pinned filter, for a four-second window and 22 seconds of
+    // deferral.
     for (rate, reserve, settlement, next, trigger, minimum) in [
         (16_000, 10_851, 12_390, 5118, 433_508, 462_410),
         (44_100, 21_818, 8806, 2183, 426_989, 452_307),
@@ -1662,7 +1656,9 @@ fn explicit_forced_fences_at_the_maintenance_threshold_have_replay_headroom() {
                     completed += 1;
                     continue;
                 }
-                other => panic!("maintenance failed instead of settling: {other:?}"),
+                other @ (BoundaryProgress::TerminalUnsettled(_) | BoundaryProgress::Ended) => {
+                    panic!("maintenance failed instead of settling: {other:?}")
+                }
             }
         }
         f.live.push(&[1.0; 377], 16_000);

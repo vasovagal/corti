@@ -1,0 +1,58 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    ignore:
+      # A bump also needs the release archive's checksum in scripts/checksums, so it is made by hand.
+      - dependency-name: sherpa-onnx
+    groups:
+      aws:
+        patterns:
+          - "aws-*"
+      cargo:
+        update-types:
+          - minor
+          - patch
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 1
+
+  - package-ecosystem: npm
+    directories:
+      - /app/ui
+      - /screenshots
+    groups:
+      npm:
+        update-types:
+          - minor
+          - patch
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:15"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/rust-setup
+    groups:
+      actions:
+        patterns:
+          - "*"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:30"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5

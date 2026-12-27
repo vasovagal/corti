@@ -76,7 +76,7 @@ corti-transcribe-aws = { workspace = true, optional = true }
 aws-config = { version = "1", optional = true }
 # STS GetCallerIdentity powers the Settings "Test credentials" button. Already resolved transitively via
 # aws-config; declared direct here so the app can call it.
-aws-sdk-sts = { version = "1", optional = true }
+aws-sdk-sts = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 # `ProvideCredentials`, so the Bedrock resolver can drive the chain the same way the SDK clients do.
 aws-credential-types = { version = "1", optional = true }
 tokio = { version = "1", features = ["rt", "time", "net"], optional = true }

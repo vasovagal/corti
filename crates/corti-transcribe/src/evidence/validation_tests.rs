@@ -1,4 +1,3 @@
-//! Decision and lineage validation on append and readback.
 use super::*;
 
 #[test]
@@ -60,7 +59,7 @@ fn first_case_trace(before: &str, after: &str) -> Group {
 
 #[test]
 fn unicode_case_mapping_keeps_positions_and_rejects_non_case_rewrites() {
-    // The first three expansions are outputs of the actual existing cleanup, not a new policy.
+    // Real outputs of the cleanup pass.
     for (before, after) in [("ß", "SS"), ("ﬃ", "FFI"), ("ǰ", "J\u{30c}"), ("a", "A")] {
         let original = format!("Um, {before}eta.");
         let (actual, fillers, stutters) = crate::segment::strip_fillers_text(&original);
@@ -81,7 +80,6 @@ fn unicode_case_mapping_keeps_positions_and_rejects_non_case_rewrites() {
             original
         );
     }
-    // Same helper as production lower_first; its multi-scalar Unicode output is representable.
     assert!(is_first_scalar_case_mapping("İeta.", "i\u{307}eta."));
     assert!(is_first_scalar_case_mapping("ßeta.", "SSeta."));
     for (before, after) in [("ß", "SX"), ("ß", "ss"), ("SS", "ß"), ("a", "b"), ("", "A")] {

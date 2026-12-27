@@ -1,9 +1,6 @@
-//! Bounded positioned edits emitted by the existing text algorithms. Never logs content.
-
 use serde::{Deserialize, Serialize};
 
-/// Maximum owned positioned-edit payload per row. Overflow preserves text output and explicitly
-/// makes its trace incomplete. Filler origin scratch has a separate equal bound and is dropped.
+// Overflow keeps the text and marks its trace incomplete.
 pub const TEXT_TRACE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,7 +19,6 @@ pub enum EditKind {
     Whitespace,
 }
 
-/// UTF-8 byte offsets into this invocation's original/replacement rows, respectively.
 /// ```compile_fail
 /// fn requires_clone<T: Clone>() {}
 /// requires_clone::<corti_transcribe::segment::TextEdit>();
@@ -53,8 +49,7 @@ pub struct PositionedEdits {
 }
 
 impl PositionedEdits {
-    // Only the pre-existing CleanupDecision::clone compatibility path may duplicate this payload.
-    // The new content-bearing trace/evidence types deliberately expose no Clone implementation.
+    // Only for the older `CleanupDecision::clone`.
     pub(super) fn legacy_copy(&self) -> Self {
         let edits = self
             .edits
@@ -96,7 +91,7 @@ impl PositionedEdits {
         self.edits = Vec::new();
         self.rule_bytes = 0;
     }
-    /// Called only at the selected rule branch, never by a candidate/dry-run matcher.
+    // Call it only where a rule was applied, never from a dry run.
     pub fn lexicon(
         &mut self,
         before: std::ops::Range<usize>,
@@ -136,7 +131,7 @@ impl PositionedEdits {
         }
         let extra = match &action {
             EditKind::Lexicon { rule_id } => rule_id.capacity(),
-            _ => 0,
+            EditKind::Filler | EditKind::Stutter | EditKind::Case | EditKind::Whitespace => 0,
         };
         if before.end > u32::MAX as usize || after.end > u32::MAX as usize || !self.room(extra) {
             self.unavailable(TraceGap::Capacity);
@@ -179,7 +174,6 @@ struct Origin {
     state: TokenState,
 }
 
-/// Tracks actual token choices, not an output-text join. No copied token strings are stored here.
 pub(super) struct FillerTrace {
     origins: Vec<Origin>,
     kept: Vec<usize>,
@@ -289,7 +283,7 @@ impl FillerTrace {
                     right..right,
                     match origin.state {
                         TokenState::Stutter => EditKind::Stutter,
-                        _ => EditKind::Filler,
+                        TokenState::Kept | TokenState::Filler => EditKind::Filler,
                     },
                 ),
             }
@@ -323,7 +317,7 @@ fn trace_kept(edits: &mut PositionedEdits, before: &str, after: &str, left: usiz
             }
         }
     }
-    // The algorithm's only other mutation of a kept token is its trailing comma/sentence mark.
+    // The only other change to a kept token is its last mark.
     let common = before[bs..]
         .chars()
         .zip(after[os..].chars())

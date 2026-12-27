@@ -1,15 +1,10 @@
-//! The persisted rule list: canonical JSON, a content digest, and bounded, validated rules.
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 pub const LEXICON_SCHEMA: u32 = 1;
-/// Upper bound on rules in one document (the word bank allows 5000 spellings; a lexicon is smaller).
 pub const MAX_RULES: usize = 5_000;
-/// Upper bound on `from`/`to` in characters.
 pub const MAX_RULE_TEXT_CHARS: usize = 128;
-/// Upper bound on the serialized document.
 pub const MAX_LEXICON_BYTES: usize = 512 * 1024;
 const MAX_NOTE_CHARS: usize = 256;
 const MAX_EXAMPLES: usize = 8;
@@ -37,8 +32,6 @@ pub enum LexiconError {
     UnknownRule(String),
 }
 
-/// A rule matches one word or a run of words. Phrases are matched before words so the longest
-/// correction wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleKind {
@@ -46,45 +39,33 @@ pub enum RuleKind {
     Phrase,
 }
 
-/// Where a rule came from, for the owner's own bookkeeping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleSource {
-    /// Accepted during `corti --review`.
     Review,
-    /// Added by hand (`corti --lexicon add`).
     Manual,
-    /// Imported from elsewhere.
     Import,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LexiconRule {
-    /// Stable id derived from `from` + `to` (`r-` + 16 hex chars).
     pub id: String,
     pub kind: RuleKind,
-    /// The text ASR produces (NFC, single spaces).
     pub from: String,
-    /// What it should have been.
     pub to: String,
-    /// Match only at word boundaries (always true for phrases; the only supported mode today).
     pub whole_word: bool,
-    /// Match regardless of case, adapting the replacement's case to the match.
     pub case_insensitive: bool,
     pub source: RuleSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Transcript snippets that prompted the rule, for the owner's later reference.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub examples: Vec<String>,
-    /// RFC 3339 timestamp supplied by the caller (this crate has no clock).
+    // Supplied by the caller, because this crate has no clock.
     pub created_at: String,
 }
 
 impl LexiconRule {
-    /// Build a validated rule; the kind is inferred (a `from` with internal whitespace is a phrase) and
-    /// the id is derived from the normalized `from` and `to`.
     pub fn new(
         from: &str,
         to: &str,
@@ -143,7 +124,6 @@ impl LexiconRule {
         Ok(self)
     }
 
-    /// Case-sensitive match (for exact acronyms or names whose case is the correction).
     pub fn case_sensitive(mut self) -> Self {
         self.case_insensitive = false;
         self
@@ -193,7 +173,6 @@ impl LexiconRule {
     }
 }
 
-/// NFC, single spaces, no control characters, bounded length.
 fn normalize_text(text: &str) -> Result<String, LexiconError> {
     let normalized: String = text
         .nfc()
@@ -224,8 +203,8 @@ fn rule_id(from: &str, to: &str) -> String {
     format!("r-{hex}")
 }
 
-/// The persisted document. `content_digest` covers the schema and the rules (not the revision), so a
-/// hand edit that changes a rule without recomputing the digest is refused at load.
+// The digest covers the schema and rules, not the revision, so a hand edit that skips it is refused
+// at load.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LexiconDocument {
@@ -243,10 +222,14 @@ impl Default for LexiconDocument {
 
 impl LexiconDocument {
     pub fn empty() -> Self {
-        Self::from_rules(0, Vec::new()).expect("an empty rule list is valid")
+        Self {
+            schema: LEXICON_SCHEMA,
+            revision: 0,
+            rules: Vec::new(),
+            content_digest: digest_of(&[]),
+        }
     }
 
-    /// A document from validated rules; duplicate `from` (case-insensitively) keeps the last one.
     pub fn from_rules(revision: u64, rules: Vec<LexiconRule>) -> Result<Self, LexiconError> {
         let mut deduped: Vec<LexiconRule> = Vec::with_capacity(rules.len());
         for rule in rules {
@@ -318,7 +301,6 @@ impl LexiconDocument {
         self.rules.iter().find(|rule| rule.id == id)
     }
 
-    /// Whether `from` is already corrected by a rule (case-insensitively).
     pub fn has_from(&self, from: &str) -> bool {
         let wanted = from.to_lowercase();
         self.rules
@@ -326,14 +308,12 @@ impl LexiconDocument {
             .any(|rule| rule.from.to_lowercase() == wanted)
     }
 
-    /// A new document with `rule` added (or replacing the rule for the same `from`) at the next revision.
     pub fn with_rule(&self, rule: LexiconRule) -> Result<Self, LexiconError> {
         let mut rules = self.rules.clone();
         rules.push(rule);
         Self::from_rules(self.revision.saturating_add(1), rules)
     }
 
-    /// A new document without the rule `id` at the next revision.
     pub fn without_rule(&self, id: &str) -> Result<Self, LexiconError> {
         if self.rule(id).is_none() {
             return Err(LexiconError::UnknownRule(id.to_owned()));
@@ -371,6 +351,14 @@ fn digest_of(rules: &[LexiconRule]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_empty_document_equals_one_built_from_no_rules() {
+        assert_eq!(
+            LexiconDocument::empty(),
+            LexiconDocument::from_rules(0, Vec::new()).unwrap()
+        );
+    }
 
     fn rule(from: &str, to: &str) -> LexiconRule {
         LexiconRule::new(from, to, RuleSource::Review, "2026-09-24T00:00:00Z").unwrap()

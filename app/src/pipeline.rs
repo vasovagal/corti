@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use corti_core::{JobStatus, RecordingMeta};
+use corti_core::{ErrorChain, JobStatus, RecordingMeta};
 use corti_jobs::{Backoff, ClaimedJob, FailOutcome};
 use corti_queue::{Job, JobUpdate, Queue};
 use corti_vagus::Vagus;
@@ -192,13 +192,13 @@ pub fn run(
     let queue = match Queue::open() {
         Ok(q) => q,
         Err(e) => {
-            error!(target: "corti::pipeline", error = %format!("{e:#}"), "cannot open job queue");
+            error!(target: "corti::pipeline", error = %ErrorChain(&e), "cannot open job queue");
             tray::set_status(&app, format!("⚠ queue unavailable: {e}"));
             return;
         }
     };
 
-    let vagus = Vagus::discover().map_err(|e| format!("{e:#}"));
+    let vagus = Vagus::discover().map_err(|e| ErrorChain(&e).to_string());
     if let Err(e) = &vagus {
         warn!(target: "corti::pipeline", error = %e, "vagus not available — notes can't be filed");
     }
@@ -223,7 +223,10 @@ pub fn run(
     match ctx.queue.jobs().recover_running() {
         Ok(0) => {}
         Ok(n) => eprintln!("[corti] re-queued {n} background job(s) orphaned by the last shutdown"),
-        Err(e) => eprintln!("[corti] cannot recover background jobs: {e:#}"),
+        Err(e) => eprintln!(
+            "[corti] cannot recover background jobs: {e}",
+            e = ErrorChain(&e)
+        ),
     }
     if let Err(e) = crate::jobs::enqueue_terminal_aws_cleanup(&ctx.queue) {
         eprintln!("[corti] cannot recover unresolved AWS cleanup: {e:#}");
@@ -275,7 +278,10 @@ pub fn run(
         .jobs()
         .enqueue_periodic(crate::jobs::SWEEP_EXPIRED, crate::jobs::SWEEP_PERIOD)
     {
-        eprintln!("[corti] cannot schedule the retention sweep: {e:#}");
+        eprintln!(
+            "[corti] cannot schedule the retention sweep: {e}",
+            e = ErrorChain(&e)
+        );
     }
     tray::set_status(&ctx.app, "Idle — waiting for a call".to_string());
 
@@ -321,7 +327,7 @@ pub fn run(
                         warn!(
                             target: "corti::pipeline",
                             job_id = %id,
-                            error = %format!("{e:#}"),
+                            error = %ErrorChain(&e),
                             "could not persist the recording end time"
                         );
                     }
@@ -404,7 +410,7 @@ fn enqueue_captured(
     processing.validate()?;
     let json =
         serde_json::to_string(processing).context("serializing capture-processing record")?;
-    queue.enqueue_with_capture_processing(meta, Some(&json))
+    Ok(queue.enqueue_with_capture_processing(meta, Some(&json))?)
 }
 
 fn import_hosted_outbox(ctx: &Ctx) {
@@ -436,7 +442,10 @@ fn next_wake(ctx: &Ctx) -> Duration {
             .min(MAX_IDLE_WAIT),
         Ok(None) => MAX_IDLE_WAIT,
         Err(e) => {
-            eprintln!("[corti] cannot read next job due time: {e:#}");
+            eprintln!(
+                "[corti] cannot read next job due time: {e}",
+                e = ErrorChain(&e)
+            );
             MAX_IDLE_WAIT
         }
     }
@@ -454,7 +463,10 @@ fn drain_due_jobs(ctx: &mut Ctx) {
             Ok(Some(j)) => j,
             Ok(None) => return,
             Err(e) => {
-                eprintln!("[corti] cannot claim background job: {e:#}");
+                eprintln!(
+                    "[corti] cannot claim background job: {e}",
+                    e = ErrorChain(&e)
+                );
                 return;
             }
         };
@@ -470,8 +482,10 @@ fn finish_job(ctx: &Ctx, job: &ClaimedJob, result: Result<()>) {
         Ok(()) => {
             if let Err(e) = ctx.queue.jobs().complete(job) {
                 eprintln!(
-                    "[corti] cannot complete job {} ({}): {e:#}",
-                    job.id, job.kind
+                    "[corti] cannot complete job {} ({}): {e}",
+                    job.id,
+                    job.kind,
+                    e = ErrorChain(&e)
                 );
             }
         }
@@ -531,7 +545,7 @@ fn finish_job(ctx: &Ctx, job: &ClaimedJob, result: Result<()>) {
                 Ok((FailOutcome::Exhausted, _)) => {
                     eprintln!("[corti]   out of attempts — parked as failed");
                 }
-                Err(e) => eprintln!("[corti] cannot record job failure: {e:#}"),
+                Err(e) => eprintln!("[corti] cannot record job failure: {e}", e = ErrorChain(&e)),
             }
             // A retry attempt's `transcribe_and_file` left the stage at Transcribing/Filing; that attempt
             // just ended (parked in backoff, exhausted → `fail`, or a bookkeeping error), so drop back to
@@ -577,7 +591,7 @@ fn record_retry_backoff(ctx: &Ctx, job: &ClaimedJob, error: &str) {
         warn!(
             target: "corti::pipeline",
             job_id = %id,
-            error = %format!("{e:#}"),
+            error = %ErrorChain(&e),
             "could not reflect retry backoff on recording"
         );
         return;
@@ -601,7 +615,10 @@ fn manual_retry(ctx: &mut Ctx, id: &str) {
             return;
         }
         Err(e) => {
-            eprintln!("[corti] retry lookup for {id} failed: {e:#}");
+            eprintln!(
+                "[corti] retry lookup for {id} failed: {e}",
+                e = ErrorChain(&e)
+            );
             return;
         }
     };
@@ -638,7 +655,10 @@ fn manual_retry(ctx: &mut Ctx, id: &str) {
         crate::jobs::RETRY_MAX_ATTEMPTS,
         Utc::now(),
     ) {
-        eprintln!("[corti] cannot schedule retry for {id}: {e:#}");
+        eprintln!(
+            "[corti] cannot schedule retry for {id}: {e}",
+            e = ErrorChain(&e)
+        );
         return;
     }
     tray::update_history(&ctx.app, id, retry_status, None, None, None);
@@ -695,12 +715,12 @@ fn schedule_retry(
     let payload =
         crate::jobs::retry_payload_with_origin(id, preferred_note.as_ref(), original_backend);
     let enqueue = crate::jobs::with_settled_quality(payload, settled_quality).and_then(|payload| {
-        ctx.queue.jobs().enqueue_recording(
+        Ok(ctx.queue.jobs().enqueue_recording(
             crate::jobs::RETRY_TRANSCRIPTION,
             &payload,
             crate::jobs::RETRY_MAX_ATTEMPTS,
             Utc::now() + chrono::Duration::from_std(JOB_BACKOFF.base).unwrap_or_default(),
-        )
+        )?)
     });
     if let Err(e) = enqueue {
         eprintln!("[corti] cannot schedule retry for {id}: {e:#}");
@@ -722,7 +742,7 @@ fn schedule_retry(
         warn!(
             target: "corti::pipeline",
             job_id = %id,
-            error = %format!("{e:#}"),
+            error = %ErrorChain(&e),
             "retry job persisted but recording backoff state could not be updated"
         );
     }
@@ -811,12 +831,12 @@ fn process_live_result(
             // attempt + five retries. Recording-id dedupe keeps existing job budgets.
             let enqueue = crate::jobs::with_settled_quality(payload, settled_quality.as_ref())
                 .and_then(|payload| {
-                    ctx.queue.jobs().enqueue_recording(
+                    Ok(ctx.queue.jobs().enqueue_recording(
                         crate::jobs::RETRY_TRANSCRIPTION,
                         &payload,
                         crate::jobs::initial_batch_attempts(fresh_batch, had_live_session),
                         Utc::now(),
-                    )
+                    )?)
                 });
             if let Err(e) = enqueue
                 && let Err(failure) = fail_with_note(
@@ -981,7 +1001,7 @@ fn live_note_created(ctx: &Ctx, meta: &RecordingMeta, note_path: PathBuf) {
         Err(e) => warn!(
             target: "corti::live",
             job_id = %id,
-            error = %format!("{e:#}"),
+            error = %ErrorChain(&e),
             "could not persist the live note path"
         ),
     }
@@ -1041,24 +1061,28 @@ fn live_discard_cleanup(ctx: &Ctx, meta: &RecordingMeta, note_path: &Path, previ
         Err(e) => {
             let reason =
                 format!("discarded live note could not be deleted: {e} (reaper: {previous_error})");
-            let persisted = ctx.queue.enqueue(meta).and_then(|id| {
-                let row = ctx
-                    .queue
-                    .get(&id)?
-                    .context("discard cleanup row disappeared")?;
-                if row.status == JobStatus::Done {
-                    return Ok(());
-                }
-                ctx.queue.update(
-                    &id,
-                    JobUpdate {
-                        status: Some(JobStatus::Failed),
-                        note_path: Some(note_path.to_path_buf()),
-                        error: Some(reason.clone()),
-                        ..Default::default()
-                    },
-                )
-            });
+            let persisted = ctx
+                .queue
+                .enqueue(meta)
+                .map_err(anyhow::Error::from)
+                .and_then(|id| {
+                    let row = ctx
+                        .queue
+                        .get(&id)?
+                        .context("discard cleanup row disappeared")?;
+                    if row.status == JobStatus::Done {
+                        return Ok(());
+                    }
+                    Ok(ctx.queue.update(
+                        &id,
+                        JobUpdate {
+                            status: Some(JobStatus::Failed),
+                            note_path: Some(note_path.to_path_buf()),
+                            error: Some(reason.clone()),
+                            ..Default::default()
+                        },
+                    )?)
+                });
             if let Err(persist_error) = persisted {
                 warn!(
                     target: "corti::live",
@@ -1097,7 +1121,10 @@ fn recover_filing_checkpoints(queue: &Queue) -> Vec<Job> {
     let rows = match queue.resumable() {
         Ok(rows) => rows,
         Err(err) => {
-            eprintln!("[corti] cannot scan for durable filing checkpoints: {err:#}");
+            eprintln!(
+                "[corti] cannot scan for durable filing checkpoints: {err}",
+                err = ErrorChain(&err)
+            );
             return Vec::new();
         }
     };
@@ -1119,20 +1146,23 @@ fn recover_filing_checkpoints(queue: &Queue) -> Vec<Job> {
             crate::jobs::RETRY_MAX_ATTEMPTS,
             Utc::now(),
         );
-        let promoted = enqueued.and_then(|_| {
-            queue.update(
-                &row.id,
-                JobUpdate {
-                    status: Some(JobStatus::PendingNote),
-                    ..Default::default()
-                },
-            )
-        });
+        let promoted = enqueued
+            .map_err(corti_queue::QueueError::from)
+            .and_then(|_| {
+                queue.update(
+                    &row.id,
+                    JobUpdate {
+                        status: Some(JobStatus::PendingNote),
+                        ..Default::default()
+                    },
+                )
+            });
         match promoted {
             Ok(()) => recovered.push(row),
             Err(err) => eprintln!(
-                "[corti] cannot resume filing checkpoint for {}: {err:#}",
-                row.id
+                "[corti] cannot resume filing checkpoint for {}: {err}",
+                row.id,
+                err = ErrorChain(&err)
             ),
         }
     }
@@ -1157,7 +1187,10 @@ fn reap_recording_rows(queue: &Queue) -> Vec<(Job, Reaped)> {
     let rows = match queue.all() {
         Ok(rows) => rows,
         Err(e) => {
-            eprintln!("[corti] cannot scan for stranded recordings: {e:#}");
+            eprintln!(
+                "[corti] cannot scan for stranded recordings: {e}",
+                e = ErrorChain(&e)
+            );
             return Vec::new();
         }
     };
@@ -1175,7 +1208,7 @@ fn reap_recording_rows(queue: &Queue) -> Vec<(Job, Reaped)> {
                 crate::jobs::RETRY_MAX_ATTEMPTS,
                 Utc::now(),
             );
-            let reset = retry.and_then(|_| {
+            let reset = retry.map_err(corti_queue::QueueError::from).and_then(|_| {
                 queue.update(
                     &row.id,
                     JobUpdate {
@@ -1187,14 +1220,22 @@ fn reap_recording_rows(queue: &Queue) -> Vec<(Job, Reaped)> {
             match reset {
                 Ok(()) => Reaped::Retrying,
                 Err(e) => {
-                    eprintln!("[corti] cannot revive stranded recording {}: {e:#}", row.id);
+                    eprintln!(
+                        "[corti] cannot revive stranded recording {}: {e}",
+                        row.id,
+                        e = ErrorChain(&e)
+                    );
                     continue;
                 }
             }
         } else {
             let msg = "app quit during the recording — audio incomplete".to_string();
             if let Err(e) = queue.fail(&row.id, &msg) {
-                eprintln!("[corti] cannot fail stranded recording {}: {e:#}", row.id);
+                eprintln!(
+                    "[corti] cannot fail stranded recording {}: {e}",
+                    row.id,
+                    e = ErrorChain(&e)
+                );
                 continue;
             }
             if let Some(note) = &row.note_path {
@@ -1218,7 +1259,7 @@ fn close_out_note(note: &Path, reason: &str) {
         warn!(
             target: "corti::live",
             note_path = %note.display(),
-            error = %format!("{e:#}"),
+            error = %ErrorChain(&e),
             "could not flip the state line of a failed recording's note"
         );
         return;
@@ -1228,7 +1269,7 @@ fn close_out_note(note: &Path, reason: &str) {
         warn!(
             target: "corti::live",
             note_path = %note.display(),
-            error = %format!("{e:#}"),
+            error = %ErrorChain(&e),
             "could not annotate a failed recording's note"
         );
     }
@@ -1241,7 +1282,7 @@ fn seed_history(ctx: &Ctx) {
     let jobs = match ctx.queue.all() {
         Ok(j) => j,
         Err(e) => {
-            warn!(target: "corti::pipeline", error = %format!("{e:#}"), "could not read recordings for tray history");
+            warn!(target: "corti::pipeline", error = %ErrorChain(&e), "could not read recordings for tray history");
             return;
         }
     };
@@ -1894,7 +1935,7 @@ fn file_and_done(
         // Startup discovery may have failed only because vagus was not installed yet. Re-probe on every
         // filing attempt so installing it during backoff does not require relaunching Corti.
         if ctx.vagus.is_err() {
-            ctx.vagus = Vagus::discover().map_err(|e| format!("{e:#}"));
+            ctx.vagus = Vagus::discover().map_err(|e| ErrorChain(&e).to_string());
             if let Ok(v) = &ctx.vagus {
                 info!(
                     target: "corti::pipeline",

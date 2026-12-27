@@ -1,11 +1,4 @@
-//! Amazon Bedrock `ConverseStream` adapter.
-//!
-//! Requests are SigV4-signed over the same injected `HttpTransport` the other documented adapters use,
-//! and replies arrive in AWS's binary event-stream framing rather than SSE. Structured output is forced
-//! tool use: Bedrock streams the tool input as JSON fragments, which gives the Live lane the same
-//! `TextDelta` cadence the other transports produce.
-//!
-//! Credentials arrive through [`AwsCredentialSource`]; this module performs no ambient discovery.
+// Does no credential discovery of its own: credentials arrive through `AwsCredentialSource`.
 
 use std::{collections::HashSet, fmt};
 
@@ -19,6 +12,7 @@ use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
+use crate::cause::coded;
 use crate::{
     common::{
         DISCARD_EVENT_SINK, DirectAdapterOptions, MAX_CATALOG_BODY_BYTES, SendFailure,
@@ -35,9 +29,8 @@ use crate::{
 pub const BEDROCK_CONVERSE_ADAPTER_VERSION: u32 = 1;
 pub const BEDROCK_EVENT_STREAM_CONTENT_TYPE: &str = "application/vnd.amazon.eventstream";
 
-/// `ListFoundationModels` publishes no per-model token limits, so the catalog declares conservative
-/// floors that every Converse-capable text model on Bedrock satisfies. Under-declaring only narrows what
-/// Corti will send; over-declaring would let a request exceed a small model's real ceiling.
+// `ListFoundationModels` gives no token limits, and declaring too little only narrows requests
+// where declaring too much could exceed a model's ceiling.
 pub const BEDROCK_CONSERVATIVE_MAX_CONTEXT_TOKENS: u64 = 32_000;
 pub const BEDROCK_CONSERVATIVE_MAX_OUTPUT_TOKENS: u64 = 4_096;
 
@@ -105,7 +98,7 @@ impl BedrockConverseAdapter {
                 transport: descriptor.transport.clone(),
                 support_tier: SupportTier::Documented,
                 exact_model_id: ModelId::new(summary.model_id)
-                    .map_err(|_| ErrorCode::MalformedOutput)?,
+                    .map_err(|error| coded(&error, ErrorCode::MalformedOutput))?,
                 account_scoped_available: true,
                 region: Some(region.clone()),
                 max_context_tokens: BEDROCK_CONSERVATIVE_MAX_CONTEXT_TOKENS,
@@ -133,7 +126,7 @@ impl BedrockConverseAdapter {
                 transport: descriptor.transport.clone(),
                 support_tier: SupportTier::Documented,
                 exact_model_id: ModelId::new(profile.inference_profile_id)
-                    .map_err(|_| ErrorCode::MalformedOutput)?,
+                    .map_err(|error| coded(&error, ErrorCode::MalformedOutput))?,
                 account_scoped_available: true,
                 region: Some(region.clone()),
                 max_context_tokens: BEDROCK_CONSERVATIVE_MAX_CONTEXT_TOKENS,
@@ -204,9 +197,9 @@ impl BedrockConverseAdapter {
         let now = self.clock.monotonic_micros();
         let deadline = MonotonicDeadline(now.saturating_add(CATALOG_TIMEOUT_MICROS));
         let wire = HttpRequest::new(HttpMethod::Get, url)
-            .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+            .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
             .with_public_header("accept", "application/json")
-            .map_err(|_| PostprocessError::from(ErrorCode::Internal))?
+            .map_err(|error| PostprocessError::from(coded(&error, ErrorCode::Internal)))?
             .with_timeout(request_timeout(deadline, now)?);
         let wire = self.sign(wire, region).map_err(PostprocessError::from)?;
         let mut exchange = send_with_retry(
@@ -235,7 +228,8 @@ impl BedrockConverseAdapter {
             deadline,
             &*self.clock,
         )?;
-        serde_json::from_slice(&bytes).map_err(|_| ErrorCode::MalformedOutput.into())
+        serde_json::from_slice(&bytes)
+            .map_err(|error| coded(&error, ErrorCode::MalformedOutput).into())
     }
 
     fn sign(&mut self, request: HttpRequest, region: &str) -> Result<HttpRequest, ErrorCode> {
@@ -275,8 +269,8 @@ impl BedrockConverseAdapter {
             self.options.max_output_tokens,
         )
         .map_err(ExecFailure::from_error)?;
-        // ListFoundationModels does not disclose which models honour Converse cache points, so explicit
-        // prefix caching is not offered at all rather than claimed and silently ignored.
+        // AWS doesn't say which models honour cache points, so refuse rather than claim a cache
+        // that is silently ignored.
         if request.cache_policy.provider != ProviderCacheMode::Off {
             return Err(ExecFailure::new(ErrorCode::PolicyBlocked, false));
         }
@@ -290,11 +284,11 @@ impl BedrockConverseAdapter {
             converse_stream_url(&region, request.model.as_str())
                 .map_err(ExecFailure::from_error)?,
         )
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_public_header("accept", BEDROCK_EVENT_STREAM_CONTENT_TYPE)
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_public_header("content-type", "application/json")
-        .map_err(|_| ExecFailure::new(ErrorCode::Internal, false))?
+        .map_err(|error| ExecFailure::new(coded(&error, ErrorCode::Internal), false))?
         .with_json_body(body)
         .with_timeout(request_timeout(request.deadline, now).map_err(ExecFailure::from_error)?);
         let wire = self
@@ -375,8 +369,8 @@ impl BedrockConverseAdapter {
                 }
             }
             if let Some(code) = buffered_boundary {
-                // Terminal usage already buffered in this chunk is reconciled, but no late text is
-                // emitted and no further network chunk is read after cancellation.
+                // Counts usage already in this chunk, but emits no late text and reads no further
+                // chunk after a cancel.
                 exchange.response.body_mut().cancel();
                 return Err(ExecFailure {
                     code,
@@ -463,7 +457,8 @@ impl ProviderAdapter for BedrockConverseAdapter {
                 Ok(terminal)
             }
             Err(failure) => {
-                // One terminal edge owns rejection for both HTTP and in-stream authentication failures.
+                // The only place that records a rejected credential, for HTTP and in-stream
+                // failures alike.
                 if failure.code == ErrorCode::AuthRejected {
                     self.credentials.mark_rejected();
                 }
@@ -499,7 +494,7 @@ const fn bedrock_capabilities() -> AdapterCapabilities {
         text_output: true,
         streaming: true,
         structured_output: true,
-        // Converse cache points exist for some models, but the catalog API does not say which.
+        // Some models have cache points, but the catalog doesn't say which.
         explicit_prefix_cache: false,
         implicit_cache_may_apply: false,
     }
@@ -518,20 +513,20 @@ fn control_plane_url(region: &str, path: &str) -> Result<Url, PostprocessError> 
         return Err(ErrorCode::Internal.into());
     }
     Url::parse(&format!("https://bedrock.{region}.amazonaws.com{path}"))
-        .map_err(|_| ErrorCode::Internal.into())
+        .map_err(|error| coded(&error, ErrorCode::Internal).into())
 }
 
 fn converse_stream_url(region: &str, model: &str) -> Result<Url, PostprocessError> {
     if !is_plausible_region(region) {
         return Err(ErrorCode::Internal.into());
     }
-    // Bedrock model ids and inference-profile ids embed `:` and `.`; the id is percent-encoded once for
-    // the wire, and SigV4 canonicalization encodes the resulting path a second time.
+    // Encoded once here for the wire, and once more by the signature, because these ids contain `:`
+    // and `.`.
     Url::parse(&format!(
         "https://bedrock-runtime.{region}.amazonaws.com/model/{}/converse-stream",
         uri_encode(model)
     ))
-    .map_err(|_| ErrorCode::Internal.into())
+    .map_err(|error| coded(&error, ErrorCode::Internal).into())
 }
 
 fn validate_bedrock_request(
@@ -579,8 +574,8 @@ fn bedrock_request_body(
         "system": system,
         "messages": [{"role": "user", "content": content}],
         "inferenceConfig": {"maxTokens": max_output_tokens, "temperature": 0},
-        // Converse has no JSON-schema response format; a single forced tool is the structured-output
-        // lever, and its streamed input fragments are what the Live lane renders.
+        // Converse has no JSON-schema response format, so one forced tool gives the structured
+        // output.
         "toolConfig": {
             "tools": [{
                 "toolSpec": {
@@ -650,7 +645,7 @@ impl BedrockStreamState {
                     dispatched: true,
                 });
             }
-            // A modelled `error` frame or an unlabelled frame is a protocol violation, not content.
+            // A protocol violation, never content.
             _ => return Err(ExecFailure::new(ErrorCode::Provider, true)),
         }
         let event_type = message.event_type().ok_or_else(malformed)?;
@@ -669,7 +664,9 @@ impl BedrockStreamState {
                     return Err(malformed());
                 }
                 let payload: BlockStart =
-                    serde_json::from_slice(message.payload()).map_err(|_| malformed())?;
+                    serde_json::from_slice(message.payload()).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 let tool = payload.start.tool_use.ok_or_else(malformed)?;
                 if tool.name != output_schema_name(request.prompt.task()) {
                     return Err(malformed());
@@ -679,12 +676,14 @@ impl BedrockStreamState {
             }
             "contentBlockDelta" => {
                 let payload: BlockDelta =
-                    serde_json::from_slice(message.payload()).map_err(|_| malformed())?;
+                    serde_json::from_slice(message.payload()).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if self.open_tool_index != Some(payload.content_block_index) {
                     return Err(malformed());
                 }
-                // A `text` delta alongside a forced tool call is reasoning prose, not the result; it is
-                // neither collected nor forwarded, so the parsed output stays exactly the tool input.
+                // Text beside a forced tool call is the model's reasoning and must not reach the
+                // output.
                 let Some(tool) = payload.delta.tool_use else {
                     return Ok(());
                 };
@@ -694,7 +693,9 @@ impl BedrockStreamState {
             }
             "contentBlockStop" => {
                 let payload: BlockStop =
-                    serde_json::from_slice(message.payload()).map_err(|_| malformed())?;
+                    serde_json::from_slice(message.payload()).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 if self.open_tool_index != Some(payload.content_block_index) {
                     return Err(malformed());
                 }
@@ -705,7 +706,9 @@ impl BedrockStreamState {
                     return Err(malformed());
                 }
                 let payload: MessageStop =
-                    serde_json::from_slice(message.payload()).map_err(|_| malformed())?;
+                    serde_json::from_slice(message.payload()).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 match payload.stop_reason.as_str() {
                     "tool_use" | "end_turn" => {}
                     "max_tokens" => return Err(malformed()),
@@ -714,13 +717,14 @@ impl BedrockStreamState {
                 self.stop_reason = Some(payload.stop_reason);
             }
             "metadata" => {
-                // Bedrock reports usage only once, in the trailing metadata frame; there is no
-                // provisional figure to disclose earlier.
+                // Usage arrives once, in the last frame.
                 if self.terminal_usage.is_some() {
                     return Err(malformed());
                 }
                 let payload: MetadataEvent =
-                    serde_json::from_slice(message.payload()).map_err(|_| malformed())?;
+                    serde_json::from_slice(message.payload()).map_err(|error| {
+                        ExecFailure::new(coded(&error, ErrorCode::MalformedOutput), true)
+                    })?;
                 self.terminal_usage = Some(
                     payload
                         .usage
@@ -730,7 +734,7 @@ impl BedrockStreamState {
                 self.terminal_at = Some(clock.monotonic_micros());
                 self.stopped = true;
             }
-            // AWS documents that new event types may appear on this stream.
+            // AWS may add event types.
             _ => {}
         }
         Ok(())
@@ -749,7 +753,7 @@ impl BedrockStreamState {
 }
 
 fn bedrock_error_code(kind: &str) -> ErrorCode {
-    // AWS sends the exception name either bare or as a Smithy shape id (`com.amazon...#Name`).
+    // AWS sends the name bare or as a shape id (`com.amazon...#Name`).
     let name = kind.rsplit(['#', '.']).next().unwrap_or(kind);
     match name {
         "AccessDeniedException" => ErrorCode::Permission,
@@ -766,8 +770,7 @@ fn bedrock_error_code(kind: &str) -> ErrorCode {
 }
 
 fn bedrock_http_code(status: u16, error_type: Option<&str>) -> ErrorCode {
-    // `x-amzn-errortype` distinguishes an expired session from a plain 403, which the status alone
-    // cannot; the status is the fallback when the header is absent.
+    // The header tells an expired session from a plain 403; the status is only the fallback.
     if let Some(error_type) = error_type.filter(|value| !value.is_empty()) {
         let code = bedrock_error_code(error_type);
         if code != ErrorCode::Provider {
@@ -945,6 +948,6 @@ impl BedrockUsage {
             reasoning_tokens: None,
             usage_complete: self.input_tokens.is_some() && self.output_tokens.is_some(),
         })
-        .map_err(|_| ErrorCode::MalformedOutput)
+        .map_err(|error| coded(&error, ErrorCode::MalformedOutput))
     }
 }

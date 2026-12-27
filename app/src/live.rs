@@ -931,7 +931,7 @@ fn live_eligible(cfg: &AppConfig) -> Result<(), &'static str> {
 fn discover_models(cfg: &AppConfig) -> Result<()> {
     use corti_transcribe_local::{LocalConfig, LocalTranscriber};
 
-    LocalTranscriber::new(LocalConfig {
+    Ok(LocalTranscriber::new(LocalConfig {
         model_dir: cfg.local_model_dir.clone(),
         diarize_far_end: cfg.local_diarize_far_end,
         embedding_model: cfg.local_embedding_model.clone(),
@@ -939,7 +939,7 @@ fn discover_models(cfg: &AppConfig) -> Result<()> {
         ggml_model: cfg.local_ggml_model.clone(),
         ..LocalConfig::default()
     })
-    .validate_models()
+    .validate_models()?)
 }
 
 // ----- The per-recording session thread -----
@@ -3811,7 +3811,12 @@ impl LiveDiarizer for corti_transcribe_local::LiveEngine {
         sample_rate: u32,
         offset_sec: f64,
     ) -> Result<Option<Vec<SpeakerTurn>>> {
-        corti_transcribe_local::LiveEngine::diarize_chunk(self, samples, sample_rate, offset_sec)
+        Ok(corti_transcribe_local::LiveEngine::diarize_chunk(
+            self,
+            samples,
+            sample_rate,
+            offset_sec,
+        )?)
     }
 }
 
@@ -3841,7 +3846,7 @@ impl NoteFiler for VagusFiler {
         body: &str,
         provenance: &corti_vagus::provenance::TranscriptProvenance,
     ) -> Result<PathBuf> {
-        corti_vagus::Vagus::discover()?.add_note(title, source, body, provenance)
+        Ok(corti_vagus::Vagus::discover()?.add_note(title, source, body, provenance)?)
     }
 }
 

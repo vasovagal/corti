@@ -10,7 +10,7 @@ use crate::{RowId, TranscriptRow};
 
 pub const REWRITE_SCHEMA_VERSION: u32 = 1;
 pub const QUESTION_SCHEMA_VERSION: u32 = 1;
-/// The only citation-free terminal answer accepted by the grounding validator.
+// The only answer the validator accepts without a citation.
 pub const EXPLICIT_NO_ANSWER: &str = "No answer in supplied transcript.";
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,8 +83,8 @@ impl RewriteValidationLimits {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ValidationError {
-    #[error("output is not valid strict JSON/UTF-8")]
-    MalformedJson,
+    #[error("output is not valid strict JSON/UTF-8: {0:?}")]
+    MalformedJson(serde_json::error::Category),
     #[error("output schema version is unsupported")]
     UnsupportedSchema,
     #[error("request target ids are invalid or duplicated")]
@@ -119,7 +119,6 @@ pub enum ValidationError {
     NonDisjointTargets,
 }
 
-/// A rewrite that has passed all-or-nothing validation against one immutable target set.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ValidatedRewrite {
     replacements: Vec<Replacement>,
@@ -140,13 +139,11 @@ impl ValidatedRewrite {
         &self.replacements
     }
 
-    /// Apply validated replacements to a copy of the same target rows, preserving all non-text fields.
     pub fn apply_to(
         &self,
         targets: &[TranscriptRow],
     ) -> Result<Vec<TranscriptRow>, ValidationError> {
-        // Fence checks remain mandatory at the coordinator, and this exact snapshot check prevents a
-        // validated replacement from being accidentally applied to changed row content/metadata.
+        // Stops a validated replacement from landing on rows that changed since.
         if targets != self.target_snapshot {
             return Err(ValidationError::InvalidTargets);
         }
@@ -204,8 +201,8 @@ pub fn parse_and_validate_rewrite(
     targets: &[TranscriptRow],
     limits: RewriteValidationLimits,
 ) -> Result<ValidatedRewrite, ValidationError> {
-    let output: RewriteOutput =
-        serde_json::from_slice(bytes).map_err(|_| ValidationError::MalformedJson)?;
+    let output: RewriteOutput = serde_json::from_slice(bytes)
+        .map_err(|error| ValidationError::MalformedJson(error.classify()))?;
     validate_rewrite(output, targets, limits)
 }
 
@@ -283,8 +280,8 @@ pub fn parse_and_validate_question(
     expected_context_truncated: bool,
     max_answer_bytes: usize,
 ) -> Result<ValidatedQuestion, ValidationError> {
-    let output: QuestionOutput =
-        serde_json::from_slice(bytes).map_err(|_| ValidationError::MalformedJson)?;
+    let output: QuestionOutput = serde_json::from_slice(bytes)
+        .map_err(|error| ValidationError::MalformedJson(error.classify()))?;
     if output.schema != QUESTION_SCHEMA_VERSION {
         return Err(ValidationError::UnsupportedSchema);
     }
@@ -329,7 +326,6 @@ pub fn parse_and_validate_question(
     })
 }
 
-/// Verify that final chunks cover every expected target exactly once and contain no other target.
 pub fn validate_disjoint_target_chunks(
     expected: &[RowId],
     chunks: &[Vec<RowId>],
@@ -360,9 +356,8 @@ fn validate_plain_text(text: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Question answers may span lines and use plain list markers (`- ` or `1. ` at a line start) so a
-/// subscription can return a running bullet list; every other control character and every other
-/// kind of markup is still refused. Rewrites stay single-line plain text.
+// Answers may use list markers and line breaks; every other control character and markup is
+// refused.
 fn validate_answer_text(text: &str) -> Result<(), ValidationError> {
     if text
         .chars()
@@ -499,7 +494,7 @@ mod tests {
             ),
             (
                 br#"{"schema":1,"replacements":[],"provider_body":"forbidden"}"#,
-                ValidationError::MalformedJson,
+                ValidationError::MalformedJson(serde_json::error::Category::Data),
             ),
         ];
         for (bytes, expected) in cases {
@@ -539,7 +534,9 @@ mod tests {
         let targets = [row("r-1", "one")];
         assert_eq!(
             parse_and_validate_rewrite(&[0xff, 0xfe], &targets, limits()),
-            Err(ValidationError::MalformedJson)
+            Err(ValidationError::MalformedJson(
+                serde_json::error::Category::Syntax
+            ))
         );
         let aggregate_limits = RewriteValidationLimits {
             request_max_output_bytes: 1,

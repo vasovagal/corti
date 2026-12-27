@@ -293,7 +293,8 @@ fn recordings_dir() -> PathBuf {
 #[cfg(feature = "local")]
 fn models_dir_or_err(state: &State<'_, ConfigState>) -> Result<PathBuf, String> {
     let override_dir = state.config.lock().unwrap().local_model_dir.clone();
-    corti_transcribe_local::models::resolve_dir(override_dir).map_err(|e| format!("{e:#}"))
+    corti_transcribe_local::models::resolve_dir(override_dir)
+        .map_err(|e| corti_core::ErrorChain(&e).to_string())
 }
 #[cfg(not(feature = "local"))]
 fn models_dir_or_err(_state: &State<'_, ConfigState>) -> Result<PathBuf, String> {

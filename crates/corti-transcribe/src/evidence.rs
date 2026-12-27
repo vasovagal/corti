@@ -1,12 +1,13 @@
-//! Local-only, versioned transcription evidence. No persistence, logging, networking, or audio API.
-//! Content-bearing types deliberately implement neither Debug nor Clone.
-//! Existing TranscriptSegment stays unchanged; Markdown is a display, not a timing/recovery source.
+// Content-bearing types here have no `Debug` or `Clone` on purpose, and nothing here logs or uses
+// the network.
 
+use std::collections::TryReserveError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
+use std::num::TryFromIntError;
 
 use crate::segment::{CleanupReason, CleanupStage, EchoVerdict};
-use corti_core::{QualityRecord, QualityTrack, TranscriptSegment};
+use corti_core::{QualityError, QualityRecord, QualityTrack, TranscriptSegment};
 use serde::{Deserialize, Serialize};
 
 #[path = "evidence/preflight.rs"]
@@ -15,15 +16,13 @@ mod preflight;
 pub const VERSION: u32 = 1;
 pub const DEFAULT_CAP: usize = 16 * 1024 * 1024;
 pub const METADATA_RESERVE: usize = 4096;
-// Inside the 16 MiB cap, not an additional unbounded snapshot. The shared quality model contains
-// bounded numeric/enum fields only. This matches the existing quality-sidecar bound conservatively.
+// Part of the 16 MiB cap, not on top of it.
 pub const QUALITY_RESERVE: usize = 256 * 1024;
-/// Separate retained-owned-capacity budget. No promise about caller allocations or allocator RSS.
+// Covers capacity this ledger keeps, not the caller's allocations or the process's memory.
 pub const DEFAULT_OWNED_CAP: usize = 2 * DEFAULT_CAP;
 pub const QUALITY_OWNED_RESERVE: usize = 64 * 1024;
 
-// Per-operation borrowed row index only; never serialized or retained. Oversized/custom ledgers or
-// failed allocation use the original scan. One index is dropped before admitting another group.
+// Dropped before the next group is admitted; above this the slower scan runs instead.
 const ROW_LOOKUP_BYTES: usize = 4 * 1024 * 1024;
 struct RowLookup<'a> {
     groups: &'a [Group],
@@ -70,36 +69,49 @@ impl<'a> RowLookup<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
+    #[error("transcript evidence capacity exceeded")]
     Capacity,
+    #[error("unsupported transcript evidence version")]
     InvalidVersion,
+    #[error("invalid transcript evidence identity")]
     InvalidIdentity,
+    #[error("invalid transcript evidence timing")]
     InvalidTiming,
+    #[error("invalid transcript evidence link")]
     InvalidLink,
+    #[error("invalid transcript evidence edit")]
     InvalidEdit,
-    InvalidQuality,
+    #[error("transcript evidence quality record is too large")]
+    QualityTooLarge,
+    #[error("invalid transcript evidence quality record")]
+    InvalidQuality(#[from] QualityError),
+    #[error("invalid transcript evidence document")]
     InvalidDocument,
-    Io,
+    #[error("transcript evidence JSON failed ({0:?})")]
+    Json(serde_json::error::Category),
+    #[error("writing transcript evidence failed: {0}")]
+    Io(io::ErrorKind),
+    #[error("transcript evidence is unavailable")]
     Unavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct InvocationId(pub u64);
 
-/// Unique owner, never inferred from speaker, timestamps, text, or a cleanup-local index.
+// Never inferred from a speaker, time, text or position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RowId {
     pub invocation: InvocationId,
     pub slot: u32,
 }
 
-// Identities carry hashes, never transcript text, so copying them is safe.
+// Hashes only, so copying them is safe.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
-    // None is an explicit unavailable identity, never a fabricated fingerprint of an unknown model.
-    // Values are existing SHA-256 hex or opaque HMAC-SHA-256 base64url identities; this API hashes nothing.
+    // `None` means unavailable; never invent a fingerprint for an unknown model.
     pub configuration_hash: Option<String>,
     pub model_hash: Option<String>,
     pub runtime_hash: Option<String>,
@@ -121,7 +133,7 @@ pub enum SignalSource {
     RetainedProcessedWav,
     OfflineInput,
     ProviderText,
-    /// Caller-supplied context with no retained upstream identity; never claimed to be fresh ASR.
+    // Never presented as fresh recognition.
     UnattributedContext,
 }
 
@@ -138,9 +150,9 @@ pub struct SignalIdentity {
 #[serde(deny_unknown_fields)]
 pub struct Row {
     pub id: RowId,
-    // None explicitly means unavailable source-track attribution, e.g. provider input.
+    // `None` means the source track is unknown.
     pub track: Option<QualityTrack>,
-    // #161 EarlyEcho uses a caller-assigned region ordinal, not a cleanup-local row position.
+    // A region number the caller assigned, not a row position.
     pub source_region_index: Option<u64>,
     pub segment: TranscriptSegment,
 }
@@ -150,14 +162,10 @@ pub struct Row {
 pub enum StageKind {
     TrueAsr,
     FallbackAsr,
-    /// The actual external context supplied to cleanup when no retained row links are available.
-    /// This is a context snapshot, never a newly claimed ASR invocation.
+    // Never presented as fresh recognition.
     ContextSnapshot,
-    /// Ordered caller references released from retained early/window stages for actual cleanup.
     CleanupAssembly,
-    /// Actual pause-based descendants of retained ASR/Echo input, with explicit UTF-8 lineage.
     Segmentation,
-    /// Actual speaker-attributed descendants, never a new ASR invocation.
     Diarization,
     ProviderInput,
     FinalProse,
@@ -167,7 +175,6 @@ pub enum StageKind {
     },
 }
 
-// Serialization adapters use the actual existing decision enums; no parallel policy is invented.
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "CleanupStage", rename_all = "snake_case")]
 enum CleanupStageWire {
@@ -202,8 +209,7 @@ enum CleanupReasonWire {
 
 pub use crate::segment::{ByteSpan, EditKind, TextEdit};
 
-/// Raw f32 metric bit patterns preserve silence infinities without JSON converting them to null.
-/// These are content-free aggregate measurements, not PCM.
+// Raw bits, because JSON would turn the infinities of silence into null.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EchoEvidence {
@@ -213,7 +219,7 @@ pub struct EchoEvidence {
     pub blocks: u64,
 }
 
-/// Preserve #161's content-free source description; these times are never a row-identity lookup key.
+// These times must never be used to look up a row.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EchoSourceDescription {
@@ -227,7 +233,7 @@ pub struct EchoSourceDescription {
 pub struct Decision {
     #[serde(with = "CleanupReasonWire")]
     pub reason: CleanupReason,
-    // Preserve #161's indices: stage-local except EarlyEcho's source-region ordinal.
+    // Local to the stage, except that `EarlyEcho` uses the source region's number.
     pub input_indices: Vec<u64>,
     pub originals: Vec<RowId>,
     pub replacements: Vec<RowId>,
@@ -241,20 +247,15 @@ pub struct Decision {
 pub struct Stage {
     pub id: InvocationId,
     pub kind: StageKind,
-    // The previous invocation in this group, or a retained invocation for a later linked group.
-    // A fresh ASR invocation has no text-stage input. Never a text/time join.
+    // A fresh recognition has none; never found by matching text or time.
     pub input: Option<InvocationId>,
-    /// Ordered assembly used only by ProviderInput, instead of `input`. Each row must still be
-    /// present in its named parent's output. This cannot resurrect a discarded historical row.
+    // Every row must still be in its parent's output, so a discarded row can't come back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assembled_input: Vec<ParentRow>,
-    /// Actual carry/context rows considered by this invocation, linked by owner and parent output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context: Vec<ParentRow>,
-    /// Caller protection on an ASR snapshot; later stages carry protection through actual edits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protected_output: Vec<RowId>,
-    /// Ordered, disjoint source ranges for segmentation/diarization output. No inferred joins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derivations: Vec<Derivation>,
     pub output: Vec<RowId>,
@@ -276,10 +277,6 @@ pub struct Derivation {
     pub replacement: RowId,
 }
 
-/// One atomic retained unit: a source/transform invocation plus its linked decisions.
-/// Later provider/prose groups may refer to a previously retained stage without copying its rows.
-/// Rows are owned once; unchanged stage output points at the same immutable row.
-///
 /// ```compile_fail
 /// fn requires_debug<T: std::fmt::Debug>() {}
 /// requires_debug::<corti_transcribe::evidence::Group>();
@@ -346,7 +343,6 @@ pub struct Ledger {
     group_heap_bytes: usize,
 }
 
-/// Count serde's actual escaped UTF-8 output, without allocating a serialization-sized scratch copy.
 struct CountWriter {
     count: usize,
     limit: usize,
@@ -368,7 +364,13 @@ impl Write for CountWriter {
 
 fn wire_size(value: &impl Serialize, limit: usize) -> Result<usize, Error> {
     let mut counter = CountWriter { count: 0, limit };
-    serde_json::to_writer(&mut counter, value).map_err(|_| Error::Capacity)?;
+    serde_json::to_writer(&mut counter, value).map_err(|error| {
+        if error.is_io() {
+            Error::Capacity
+        } else {
+            Error::Json(error.classify())
+        }
+    })?;
     Ok(counter.count)
 }
 
@@ -414,7 +416,7 @@ impl Ledger {
         self.document.final_quality.as_ref()
     }
 
-    /// Ledger value plus actual retained String/Vec capacities, excluding allocator bookkeeping.
+    // Excludes the allocator's own bookkeeping.
     pub fn owned_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + vector_bytes(&self.document.groups)
@@ -439,8 +441,7 @@ impl Ledger {
             .ok_or(Error::InvalidLink)
     }
 
-    /// Moves a bounded group into the ledger. Never clones its text and never partially retains it.
-    /// First cap exhaustion seals content; later groups only advance the truncation summary.
+    // Keeps a whole group or none of it; the first one over the cap seals the content.
     pub fn append(&mut self, group: Group) -> Result<Append, Error> {
         let last = group.check_ids(self.next_invocation()?)?;
         if let Some(cause) = self.document.truncation.cause {
@@ -459,7 +460,7 @@ impl Ledger {
         let projected_capacity = if self.document.groups.len() == self.document.groups.capacity() {
             replacement
                 .try_reserve_exact(self.document.groups.len() + 1)
-                .map_err(|_| Error::Capacity)?;
+                .map_err(|TryReserveError { .. }| Error::Capacity)?;
             vector_bytes(&replacement)
         } else {
             vector_bytes(&self.document.groups)
@@ -516,20 +517,25 @@ impl Ledger {
         self.document.last_invocation = last;
     }
 
-    /// Final quality is the same shared type, retained even after content truncation.
-    /// Invalid/oversized input is rejected without silently replacing the previous authoritative record.
+    // Kept even after the content is truncated, and an invalid record never replaces the previous
+    // one.
     pub fn set_final_quality(&mut self, quality: QualityRecord) -> Result<(), Error> {
         if quality_heap_bytes(&quality) > QUALITY_OWNED_RESERVE {
-            return Err(Error::InvalidQuality);
+            return Err(Error::QualityTooLarge);
         }
-        quality.validate().map_err(|_| Error::InvalidQuality)?;
-        wire_size(&quality, QUALITY_RESERVE).map_err(|_| Error::InvalidQuality)?;
+        quality.validate()?;
+        wire_size(&quality, QUALITY_RESERVE).map_err(|error| {
+            if error == Error::Capacity {
+                Error::QualityTooLarge
+            } else {
+                error
+            }
+        })?;
         self.document.final_quality = Some(quality);
         Ok(())
     }
 
-    /// Exact preimage of a retained stage. The caller gets references, not another text ledger.
-    /// Omitted or unknown invocations are unavailable, never reconstructed from final prose.
+    // An omitted stage is unavailable and is never rebuilt from the final text.
     pub fn reconstruct_input(&self, invocation: InvocationId) -> Result<Vec<&Row>, Error> {
         for group in &self.document.groups {
             if let Some(stage) = group.stages.iter().find(|stage| stage.id == invocation) {
@@ -576,10 +582,14 @@ impl Ledger {
         wire_size(&self.document, self.cap)
     }
 
-    /// Production persistence can stream directly to its bounded atomic-file writer; no full JSON clone.
+    // Streams, so the document is never copied whole.
     pub fn write_json(&self, writer: impl Write) -> Result<(), Error> {
         self.serialized_len()?;
-        serde_json::to_writer(writer, &self.document).map_err(|_| Error::Io)
+        serde_json::to_writer(writer, &self.document).map_err(|error| {
+            error
+                .io_error_kind()
+                .map_or(Error::Json(error.classify()), Error::Io)
+        })
     }
 
     pub fn read_json(bytes: &[u8], cap: usize) -> Result<Self, Error> {
@@ -597,14 +607,11 @@ impl Ledger {
         let mut ledger = Self::with_limits(cap, owned_cap)?;
         preflight::check(bytes, owned_cap)?;
         let mut document: Document =
-            serde_json::from_slice(bytes).map_err(|_| Error::InvalidDocument)?;
+            serde_json::from_slice(bytes).map_err(|error| Error::Json(error.classify()))?;
         if document.schema_version != VERSION {
             return Err(Error::InvalidVersion);
         }
-        // JSON carries lengths, not allocation capacities. Drop parse-time spare capacity before
-        // admission. Boxed-slice/string conversion produces length-sized retained allocations;
-        // each is no larger than the corresponding owner that originally wrote these bytes.
-        // Parsing/reallocation scratch is not covered by the retained-owned-capacity limit.
+        // Drop spare capacity left by parsing first, or it would count against the limit.
         compact_vec(&mut document.groups);
         for group in &mut document.groups {
             group.compact_owned();
@@ -624,8 +631,8 @@ impl Ledger {
         {
             return Err(Error::Capacity);
         }
-        // Validate the canonical retained representation in place. Re-appending would regrow
-        // vectors and reintroduce allocation-dependent admission. Never omit a readback group.
+        // Validated in place, because appending again would regrow the vectors and make admission
+        // depend on the allocator.
         for (index, group) in document.groups.iter().enumerate() {
             let last = group.check_ids(ledger.next_invocation()?)?;
             let separator = usize::from(index != 0);
@@ -890,8 +897,7 @@ impl Group {
                     previous.is_some(),
                 )
             };
-            // An assembly only orders retained owners. Its contract must also hold for direct
-            // append and readback, independently of the higher-level recording adapter.
+            // Checked here too, because a direct append or a file read back bypasses the recorder.
             if stage.kind == StageKind::CleanupAssembly
                 && (stage.output != input.as_ref()
                     || rows.keys().any(|row| row.invocation == stage.id))
@@ -1057,8 +1063,9 @@ fn validate_cleanup<'a>(
                 {
                     return Err(Error::InvalidLink);
                 }
-            } else if input.get(usize::try_from(*position).map_err(|_| Error::InvalidLink)?)
-                != Some(original)
+            } else if input.get(
+                usize::try_from(*position).map_err(|TryFromIntError { .. }| Error::InvalidLink)?,
+            ) != Some(original)
             {
                 return Err(Error::InvalidLink);
             }
@@ -1127,7 +1134,11 @@ fn validate_cleanup<'a>(
                                 | EditKind::Case
                                 | EditKind::Whitespace
                         ),
-                        _ => false,
+                        CleanupStage::Sort
+                        | CleanupStage::EarlyEcho
+                        | CleanupStage::Echo
+                        | CleanupStage::Merge
+                        | CleanupStage::Backchannel => false,
                     };
                     if !allowed {
                         return Err(Error::InvalidEdit);
@@ -1162,8 +1173,8 @@ fn validate_cleanup<'a>(
             }
         }
     } else {
-        // Every structural or textual change must be exactly the result of the linked decisions.
-        // Unchanged input rows retain identity and order; each merge consumes one contiguous range.
+        // Every change must follow exactly from the linked decisions; an unchanged row keeps its
+        // identity and order.
         let (mut read, mut written) = (0, 0);
         while read < input.len() {
             if let Some(d) = stage
@@ -1230,7 +1241,7 @@ fn validate_merge<'a>(
         if index + 1 < d.originals.len() {
             text = text.trim_end();
         }
-        // An empty intermediate fragment's joining space is removed by the next trim_end.
+        // The next trim removes the space that joined an empty fragment.
         if index > 0 && index + 1 < d.originals.len() && text.is_empty() {
             continue;
         }
@@ -1299,9 +1310,8 @@ fn validate_edits(before: &str, after: &str, edits: &[TextEdit]) -> Result<(), E
     Ok(())
 }
 
-// The existing filler pass applies upper_first/lower_first, including Unicode expansions.
-// A trace may span just that scalar or include an unchanged suffix. It cannot substitute an
-// arbitrary case-fold-equivalent string, recase the suffix, or cross invalid UTF-8 boundaries.
+// Allows only the first letter's case to change, expansions included, and never a string that
+// merely folds to the same text.
 fn is_first_scalar_case_mapping(before: &str, after: &str) -> bool {
     let mut chars = before.chars();
     chars.next().is_some_and(|first| {

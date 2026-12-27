@@ -1,0 +1,36 @@
+[graph]
+targets = ["aarch64-apple-darwin"]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2026-0387", reason = "timing leaks in crypto-bigint 0.5: only the AWS SDK's SigV4a signer for S3 multi-region buckets uses it, and its p256 has no release on a fixed version" },
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained, not a vulnerability: chrono types are in corti-core's public API; removable when the workspace moves to jiff" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/handy-computer/transcribe.cpp.git"]

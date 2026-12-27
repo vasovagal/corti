@@ -1,23 +1,9 @@
-//! Chunked / live transcription over the resident Parakeet engine (ADR 0009).
-//!
-//! [`LiveTranscriber`] is a **pull-based, synchronous** wrapper around the same selected [`crate::Asr`] and
-//! sherpa Silero VAD the batch path uses: audio is
-//! `push`ed in arbitrary-sized chunks, resampled to 16 kHz, fed to a single stateful Silero VAD, and each
-//! **completed** VAD speech region is decoded immediately — so the decode cost lands inside the `push` that
-//! closes a region, not on a separate tick. Recognized [`Word`]s queue up; the caller drains them with
-//! [`LiveTranscriber::poll_words`], can force a reusable durability boundary with
-//! [`LiveTranscriber::checkpoint`], and ends the stream with [`LiveTranscriber::finish`].
-//!
-//! Timestamps stay **call-relative** across pushes and checkpoints: within an epoch,
-//! `SpeechSegment::start()` is VAD-relative; each checkpoint advances a cumulative 16 kHz sample base before
-//! resetting that VAD, and decoded offsets add the base back.
-//!
-//! The core is deliberately sync (guardrail 9 — no runtime in the engine); the optional async `Stream`
-//! adapter lives behind the `stream` feature at the bottom of this file.
+// Decoding happens inside `push`, and times count from the start of the call even across
+// checkpoints.
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use crate::error::Result;
 use corti_transcribe::decode::{DecodeErrorCategory, DecodeReport, RegionOutcome, RegionStatus};
 use corti_transcribe::segment::{SpeakerTurn, Word};
 use sherpa_onnx::{OfflineSpeakerDiarization, VoiceActivityDetector};
@@ -42,7 +28,7 @@ use terminal::TerminalState;
 #[path = "native_boundary_matrix.rs"]
 mod native_boundary_matrix;
 
-/// Visit borrowed completed PCM before popping it, avoiding an extra region-sized allocation.
+// Borrowed, so a whole region isn't copied.
 pub(crate) trait Segmenter: Send {
     fn accept(&mut self, samples: &[f32]);
     fn flush(&mut self);
@@ -51,7 +37,7 @@ pub(crate) trait Segmenter: Send {
     fn boundary_idle(&self) -> bool {
         false
     }
-    /// Fresh-state processing contract for deterministic adapters. Arbitrary native VADs are unknown.
+    // `None` for a detector whose timing isn't pinned.
     fn terminal_guard(&self) -> Option<usize> {
         None
     }
@@ -72,7 +58,7 @@ impl Segmenter for VoiceActivityDetector {
     }
     fn drain_completed(&mut self, visit: &mut dyn FnMut(u64, &[f32])) {
         while let Some(segment) = self.front() {
-            // Negative native positions are unmappable and are handled by the shared drain path.
+            // The drain below handles negative positions, which can't be mapped.
             visit(
                 u64::try_from(segment.start()).unwrap_or(u64::MAX),
                 segment.samples(),
@@ -82,27 +68,21 @@ impl Segmenter for VoiceActivityDetector {
     }
 }
 
-/// Accumulates 16 kHz samples and releases them in whole [`VAD_WINDOW`]-sized windows, carrying the
-/// sub-window remainder across pushes so the VAD sees exactly the window sequence a batch `.chunks(512)`
-/// would. Pure (no model state) — chunk-boundary handling and the absolute-time counter are unit-tested here.
+// Carries the remainder, so the detector sees the same windows as in a batch run.
 #[derive(Default)]
 struct WindowBuffer {
     buf: Vec<f32>,
-    /// Total 16 kHz samples released to the VAD so far. Test-only invariant counter — production word
-    /// offsets come from `SpeechSegment::start()` (the VAD's own absolute index), never from this.
+    // Only for tests: word times come from the detector's own index.
     fed: u64,
 }
 
 impl WindowBuffer {
-    /// Append `samples`; return the number of whole windows now ready to release.
     fn extend(&mut self, samples: &[f32]) -> usize {
         self.buf.extend_from_slice(samples);
         self.buf.len() / VAD_WINDOW
     }
 
-    /// Take the complete-window prefix (a multiple of [`VAD_WINDOW`]), retaining the remainder. The prefix
-    /// keeps the buffer's original allocation (the small remainder is what gets copied), so this is cheap
-    /// even for a whole-channel batch push. Advances the fed-sample counter.
+    // Keeps the original allocation and copies only the small remainder.
     fn take_windows(&mut self) -> Vec<f32> {
         let n = (self.buf.len() / VAD_WINDOW) * VAD_WINDOW;
         self.fed += n as u64;
@@ -110,42 +90,31 @@ impl WindowBuffer {
         std::mem::replace(&mut self.buf, remainder)
     }
 
-    /// Take whatever remains (the final partial window) — called once at finish. Advances the counter.
+    // Call it once, at the end.
     fn take_remainder(&mut self) -> Vec<f32> {
         self.fed += self.buf.len() as u64;
         std::mem::take(&mut self.buf)
     }
 }
 
-/// Pull-based, synchronous chunked transcriber over one mono channel.
-///
-/// Feed audio with [`push`](Self::push) (any sample rate — resampled to 16 kHz internally, continuously
-/// across pushes). **Decoding happens inside `push`**: when a VAD speech region closes, it is decoded on the
-/// spot and its words are queued. Drain queued words without blocking via [`poll_words`](Self::poll_words),
-/// force/reuse a bounded epoch via [`checkpoint`](Self::checkpoint), and flush the final trailing region with
-/// [`finish`](Self::finish).
-///
-/// One `LiveTranscriber` handles one channel (its VAD is stateful); the [`Asr`] engine is shared —
-/// pass the same `Arc` to a second instance for the far-end channel.
 pub struct LiveTranscriber {
     rec: Arc<dyn RegionDecoder>,
     vad: Box<dyn Segmenter>,
-    /// Built lazily on the first non-16 kHz push and reused so resampling is continuous across pushes.
+    // Reused, so resampling is continuous across pushes.
     resampler: Option<Resampler>,
     src_rate: i32,
     win: WindowBuffer,
     pending: Vec<Word>,
-    /// Absolute 16 kHz sample offset of the current VAD epoch. `checkpoint()` resets the VAD so its next
-    /// `SpeechSegment::start()` begins at zero; adding this base keeps word timestamps call-relative.
+    // The detector's positions restart after a checkpoint; this keeps times relative to the call.
     vad_base_samples: u64,
     finished: bool,
-    /// One-shot latch so a persistent `LinearResampler::create` failure logs once, not per push.
+    // Logs a lasting failure once instead of on every push.
     resampler_warned: bool,
     input_clock: InputClock,
     skipped_clock: SkippedClock,
     report: DecodeReport,
     decode_complete: bool,
-    /// If an input clock is unrepresentable, later words cannot carry trustworthy timestamps.
+    // Without a usable clock, later words have no trustworthy times.
     clock_available: bool,
     boundary: Option<BoundaryState>,
     terminal: TerminalState,
@@ -154,16 +123,13 @@ pub struct LiveTranscriber {
 }
 
 impl LiveTranscriber {
-    /// Wrap a resident ASR engine and a fresh (per-channel) Silero VAD. Build them via
-    /// [`crate::Asr`] plus a VAD built by the crate, or use [`crate::LiveEngine`] to load once and spawn
-    /// a transcriber per channel.
-    /// An externally supplied detector has unknown configuration/state provenance, so terminal
-    /// completeness cannot be certified. LiveEngine establishes the pinned fresh-state contract.
+    // A detector supplied from outside has unknown settings, so its completeness can't be
+    // certified; `LiveEngine` can.
     pub fn new(rec: Arc<Asr>, vad: VoiceActivityDetector) -> Self {
         Self::with_parts(rec, Box::new(vad))
     }
 
-    /// Only for a fresh detector just constructed by engine::build_vad with the pinned configuration.
+    // Only for a fresh detector from `engine::build_vad`.
     pub(crate) fn from_pinned_vad(rec: Arc<Asr>, vad: VoiceActivityDetector) -> Self {
         let mut live = Self::new(rec, vad);
         live.terminal.guard = Some(terminal::PINNED_GUARD);
@@ -194,10 +160,7 @@ impl LiveTranscriber {
         }
     }
 
-    /// Push a chunk of mono audio at `sample_rate`. Resamples to 16 kHz (a no-op when `sample_rate` is
-    /// already 16 kHz), feeds the VAD in 512-sample windows, and decodes+queues the words of every region
-    /// that closes as a result — so a long region's decode cost is paid by whichever push closes it. Cheap
-    /// while a region is still open (just buffering + VAD). No-op after [`finish`](Self::finish).
+    // The push that closes a region pays for decoding it.
     pub fn push(&mut self, samples: &[f32], sample_rate: u32) {
         if self.finished || samples.is_empty() {
             return;
@@ -243,8 +206,7 @@ impl LiveTranscriber {
         }
         let rate = sample_rate as i32;
         if rate == TARGET_RATE {
-            // A 16 kHz push while a resampler is live: flush its buffered tail first, otherwise those
-            // samples are stranded and finish() would inject them out of order after the 16 kHz audio.
+            // Flush first, or those samples would come out at the end, out of order.
             self.flush_resampler_tail();
             if self
                 .input_clock
@@ -255,13 +217,12 @@ impl LiveTranscriber {
             self.feed_16k(samples);
             return;
         }
-        // A mid-stream rate change: flush the old resampler's tail before it's replaced, so no samples are
-        // dropped at the switch.
+        // Flush first, so the switch drops no samples.
         if self.resampler.is_some() && self.src_rate != rate {
             self.flush_resampler_tail();
         }
         self.ensure_resampler(rate);
-        // Resample to an owned buffer first so the resampler borrow ends before `feed_16k`'s `&mut`.
+        // An owned buffer, so the borrow ends before `feed_16k`.
         let up = self.resampler.as_mut().map(|r| r.push(samples));
         match up {
             Some(up) => {
@@ -273,15 +234,13 @@ impl LiveTranscriber {
                 }
                 self.feed_16k(&up);
             }
-            // `create()` failed: drop the chunk rather than feed source-rate samples as 16 kHz (that garbles
-            // words and stretches timestamps silently). Warn once; ensure_resampler retries on later pushes.
+            // Drop the chunk: treating its samples as 16 kHz would garble words and stretch times
+            // without a sign.
             None => {
-                // Close any valid speech preceding the loss before advancing the timeline. Reusing an
-                // open VAD region here would join unrelated speech across the missing chunk.
+                // Close the open region first, or it would join speech across the gap.
                 self.flush_decode_tail();
                 if let Some(boundary) = &mut self.boundary {
-                    // The opt-in owner cannot reset away a pending fence or its source mappings.
-                    // Terminate this live path truthfully; the ordinary compatibility path below is unchanged.
+                    // A pending fence can't be reset away, so end this path and report it.
                     boundary.failed = Some(BoundaryError::ResamplerUnavailable);
                     self.report.record(RegionOutcome {
                         span: input_span,
@@ -323,9 +282,7 @@ impl LiveTranscriber {
         }
     }
 
-    /// Flush whatever the live resampler still holds through `feed_16k`, then drop it (a later non-16 kHz
-    /// push rebuilds a fresh one). Called before a rate change or a 16 kHz push so the buffered tail is
-    /// emitted in order rather than stranded until finish().
+    // Keeps the buffered tail in order across a rate change.
     fn flush_resampler_tail(&mut self) {
         let tail = self.resampler.as_mut().map(Resampler::finish);
         self.resampler = None;
@@ -342,7 +299,7 @@ impl LiveTranscriber {
         self.win.fed.saturating_add(self.win.buf.len() as u64)
     }
 
-    /// Drain bounded, content-free decode outcomes. Completeness remains sticky after this drain.
+    // Completeness stays sticky after this.
     pub fn take_decode_report(&mut self) -> DecodeReport {
         std::mem::take(&mut self.report)
     }
@@ -351,7 +308,7 @@ impl LiveTranscriber {
         self.decode_complete
     }
 
-    /// The batch path has already performed the canonical resampling, but reports original WAV frames.
+    // Already resampled, but reports still count the WAV's own frames.
     pub(crate) fn push_resampled(
         &mut self,
         samples: &[f32],
@@ -372,7 +329,6 @@ impl LiveTranscriber {
         self.feed_16k(samples);
     }
 
-    /// Non-blocking drain of the words decoded so far. `None` when nothing is queued.
     pub fn poll_words(&mut self) -> Option<Vec<Word>> {
         if self.pending.is_empty() {
             None
@@ -381,12 +337,7 @@ impl LiveTranscriber {
         }
     }
 
-    /// Force the current bounded VAD/resampler tail to become final words without unloading the recognizer,
-    /// then reset the VAD epoch so more chunks can be pushed. This is the durable live-filing boundary: a
-    /// caller can write the returned words, release its rolling audio, and continue with constant memory.
-    ///
-    /// Timestamps remain seconds from the start of the full stream, not from this checkpoint. Calling this
-    /// with no new audio simply drains any un-polled words and is otherwise a no-op.
+    // Write the returned words before releasing the audio; the model stays loaded.
     pub fn checkpoint(&mut self) -> Vec<Word> {
         if self.finished {
             return std::mem::take(&mut self.pending);
@@ -400,9 +351,7 @@ impl LiveTranscriber {
         std::mem::take(&mut self.pending)
     }
 
-    /// Flush the VAD (and the resampler tail), decode the final trailing region, and return **all** remaining
-    /// words — those from the flush plus anything queued but not yet polled. Idempotent: a second call
-    /// returns whatever has accumulated since (normally empty).
+    // Safe to call twice.
     pub fn finish(&mut self) -> Vec<Word> {
         if self.boundary.is_some() {
             match self.advance_boundary(BoundaryInput::SourceEnded) {
@@ -429,8 +378,7 @@ impl LiveTranscriber {
         std::mem::take(&mut self.pending)
     }
 
-    /// Flush one epoch's resampler/VAD tails into `pending`. The `WindowBuffer` sample counter remains
-    /// cumulative across epochs and supplies the next checkpoint's absolute timestamp base.
+    // The sample counter carries on, because it is the base for the next epoch's times.
     fn flush_decode_tail(&mut self) {
         self.flush_resampler_tail();
         if self.boundary.is_some() {
@@ -454,16 +402,13 @@ impl LiveTranscriber {
         self.drain_regions();
     }
 
-    /// Feed already-16 kHz samples: buffer to whole VAD windows, then for each window accept + drain any
-    /// regions the VAD closed.
     fn feed_16k(&mut self, samples_16k: &[f32]) {
         self.retain_reset_tail(samples_16k);
         if self.boundary.is_some() {
             self.feed_boundary_16k(samples_16k);
             return;
         }
-        // Zero-copy batch path: with nothing carried, feed whole windows straight from the input slice and
-        // buffer only the sub-window remainder — a whole-channel push copies just the tail, not the channel.
+        // Feeds straight from the input, so a whole-channel push copies only its tail.
         if self.win.buf.is_empty() {
             let (windows, remainder) = samples_16k.as_chunks::<VAD_WINDOW>();
             for window in windows {
@@ -474,7 +419,6 @@ impl LiveTranscriber {
             self.win.buf.extend_from_slice(remainder);
             return;
         }
-        // Carry path: append to the retained remainder and release whole windows from the combined buffer.
         if self.win.extend(samples_16k) == 0 {
             return;
         }
@@ -504,7 +448,7 @@ impl LiveTranscriber {
         }
     }
 
-    /// The sole completed-region path, shared by native VAD and deterministic fault-injection tests.
+    // The only path for a completed region, in tests too.
     fn drain_regions(&mut self) {
         let Self {
             rec,
@@ -536,8 +480,7 @@ impl LiveTranscriber {
                 }
                 return;
             };
-            // A reset replays already-attempted context to warm the VAD (see boundary.rs). Decode a
-            // region only from the attempted end so no audio is decoded twice.
+            // Replayed audio only warms the detector and is never decoded twice.
             let skip = boundary
                 .as_ref()
                 .map_or(0, |state| state.replay_context_end.saturating_sub(start));
@@ -549,7 +492,7 @@ impl LiveTranscriber {
                 relative_start + skip,
                 &samples[skip as usize..],
             );
-            // Native-only terminal padding never owns source samples or reaches ASR.
+            // The padding native needs at the end must never reach recognition.
             let full_end = terminal.clip_end.map_or(full_end, |end| full_end.min(end));
             if full_end <= start {
                 return;
@@ -600,13 +543,12 @@ impl LiveTranscriber {
                 .and_then(|(start, end)| input_clock.input_span(start, end));
             if span == Err(MappingError::Invalid) {
                 terminal.ownership_valid = false;
-                // No backend call or timed words can be trusted for invalid native coordinates.
+                // Nothing from the backend can be trusted at invalid positions.
                 report.omit_failure();
                 *decode_complete = false;
                 return;
             }
-            // Native VAD indices live on an integer grid; failed input can last a fractional 16 kHz
-            // sample. Apply that remainder immediately, including after recovery and checkpoints.
+            // The detector counts whole samples, but failed input can last a fraction of one.
             let offset = absolute_offset_sec(*vad_base_samples, relative_start)
                 + skipped_clock.fractional_seconds();
             if let Some(state) = boundary {
@@ -641,7 +583,7 @@ impl LiveTranscriber {
                 decoded.status,
                 RegionStatus::Complete | RegionStatus::RecognizedEmpty
             ) {
-                // Valid canonical timing and successful decoding survive loss of source-span detail.
+                // Losing the source span doesn't affect the words or their times.
                 report.omit_metadata();
             } else {
                 report.omit_failure();
@@ -655,9 +597,6 @@ fn absolute_offset_sec(vad_base_samples: u64, segment_start: u64) -> f64 {
     vad_base_samples.saturating_add(segment_start) as f64 / TARGET_RATE as f64
 }
 
-/// A resident local ASR engine: one loaded recognizer ([`Asr`] — sherpa or ggml) plus the VAD parameters
-/// needed to spawn a fresh [`LiveTranscriber`] per channel. Each channel needs its own stateful VAD, but all
-/// channels share the single (thread-safe) recognizer. Build via [`crate::LocalTranscriber::live_engine`].
 pub struct LiveEngine {
     rec: Arc<Asr>,
     models: crate::models::Models,
@@ -683,20 +622,16 @@ impl LiveEngine {
         }
     }
 
-    /// Spawn a [`LiveTranscriber`] for one channel: a fresh Silero VAD sharing the resident recognizer.
     pub fn channel(&self) -> Result<LiveTranscriber> {
         let vad = engine::build_vad(&self.models, self.vad_threshold, self.vad_min_silence)?;
-        Ok(LiveTranscriber::from_pinned_vad(self.rec.clone(), vad))
+        Ok(LiveTranscriber::from_pinned_vad(Arc::clone(&self.rec), vad))
     }
 
-    /// Whether this engine loaded the optional far-end diarizer.
     pub fn diarizes_far_end(&self) -> bool {
         self.diarizer.is_some()
     }
 
-    /// Diarize one bounded far-end audio window and lift its turns onto the full recording timeline.
-    /// `samples` may use the capture rate; the diarizer always receives a temporary 16 kHz buffer which is
-    /// released when this call returns. `Ok(None)` means diarization was not configured.
+    // `Ok(None)` means diarization isn't configured.
     pub fn diarize_chunk(
         &self,
         samples: &[f32],
@@ -718,9 +653,7 @@ impl LiveEngine {
 
 #[cfg(feature = "stream")]
 mod stream {
-    //! Async edge adapter (ADR 0009): a `futures_core::Stream<Item = Vec<Word>>` over the sync
-    //! [`LiveTranscriber`]. The core stays sync — this owns a dedicated std thread running the transcriber and
-    //! bridges it to the async world with a tokio mpsc, so no runtime ever enters the engine.
+    // The engine stays synchronous; this thread is the only bridge to async code.
 
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::pin::Pin;
@@ -737,13 +670,10 @@ mod stream {
 
     use super::LiveTranscriber;
 
-    /// Bounded audio backlog before the sink drops chunks. Mirrors the capture tee's lossy-bounded contract
-    /// (ADR 0009): live audio is throwaway, so a slow decoder drops rather than growing memory + word latency
-    /// without bound.
+    // Live audio is disposable, so a slow decoder drops it rather than growing memory and delay.
     const AUDIO_BACKLOG: usize = 64;
 
-    /// Terminal decode facts for the input admitted by the worker. This is not a source/capture
-    /// completeness certificate: rejected sink chunks never entered the transcriber's input clock.
+    // Covers only what the worker accepted; dropped chunks never reached this clock.
     #[derive(Clone, Debug)]
     pub struct LiveStreamCompletion {
         report: DecodeReport,
@@ -753,20 +683,18 @@ mod stream {
     }
 
     impl LiveStreamCompletion {
-        /// Bounded region facts, with source spans relative to worker-admitted input only.
         pub fn decode_report(&self) -> &DecodeReport {
             &self.report
         }
-        /// Whether decoding completed for admitted input; inspect dropped chunks separately.
+        // Check the dropped chunks separately.
         pub fn decode_complete(&self) -> bool {
             self.decode_complete
         }
-        /// Whether the worker failed, independently of ordinary typed decoder failures.
+        // Separate from an ordinary decode failure.
         pub fn worker_failed(&self) -> bool {
             self.worker_failed
         }
-        /// The same rejected-send counter as the sink, including pushes after worker exit. This is
-        /// not a source-frame count or a count of queued audio abandoned when a worker fails.
+        // Counts refused sends, not frames or audio left in the queue when a worker fails.
         pub fn dropped_chunks(&self) -> usize {
             self.dropped.load(Ordering::Relaxed)
         }
@@ -825,7 +753,7 @@ mod stream {
                     status: RegionStatus::Failed(DecodeErrorCategory::BackendFailure),
                 });
             } else {
-                // No trustworthy nonempty pending span is available; never invent source coordinates.
+                // Never invent source positions for audio that is still pending.
                 self.report.omit_failure();
             }
         }
@@ -855,7 +783,7 @@ mod stream {
             }
         };
         if emit {
-            // Observable without a tracing subscriber. No words, panic payload or native error text.
+            // Visible without a log subscriber, and free of words and native error text.
             eprintln!("warning: live transcription stream ended with incomplete output");
         }
     }
@@ -869,7 +797,7 @@ mod stream {
         while let Ok((samples, rate)) = audio_rx.recv() {
             let pushed = catch_unwind(AssertUnwindSafe(|| live.push(&samples, rate)));
             {
-                // Drain even when this same push already recorded facts and then panicked.
+                // Drain even when this push panicked after recording facts.
                 let mut state = lock_state(state);
                 state.collect(live);
                 if pushed.is_err() {
@@ -879,7 +807,8 @@ mod stream {
             if let Some(words) = live.poll_words()
                 && words_tx.send(words).is_err()
             {
-                return; // Existing consumer-drop behavior: stop, without another decode/finish.
+                // The consumer is gone, so stop without another decode.
+                return;
             }
             if pushed.is_err() {
                 return;
@@ -898,38 +827,29 @@ mod stream {
             Err(_) => live.poll_words().unwrap_or_default(),
         };
         if !tail.is_empty() {
-            let _ = words_tx.send(tail);
+            words_tx.send(tail).ok();
         }
     }
 
-    /// Sink half: push audio (any sample rate) from any thread. Never blocks — when the decoder falls behind
-    /// real time the bounded queue fills and further chunks are dropped (counted in
-    /// [`dropped_chunks`](Self::dropped_chunks)) rather than queued unbounded. Dropping the sink flushes the
-    /// transcriber and ends the stream.
+    // Never blocks: a full queue drops the chunk and counts it.
     pub struct LiveSink {
         tx: std::sync::mpsc::SyncSender<(Vec<f32>, u32)>,
         dropped: Arc<AtomicUsize>,
     }
 
     impl LiveSink {
-        /// Hand a chunk of mono audio to the worker thread. Ordering is preserved; never blocks. A chunk
-        /// that finds the bounded queue full (or the worker gone) is dropped and counted.
         pub fn push(&self, samples: Vec<f32>, sample_rate: u32) {
             if self.tx.try_send((samples, sample_rate)).is_err() {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        /// Total chunks dropped so far because the decoder fell behind (queue full) or the worker exited.
         pub fn dropped_chunks(&self) -> usize {
             self.dropped.load(Ordering::Relaxed)
         }
     }
 
-    /// Stream half: yields a `Vec<Word>` each time the worker decodes one or more regions, then `None` once
-    /// the worker ends. Reaching `None` joins the worker and exposes [`completion`](Self::completion).
-    /// EOF means termination, not complete decoding or complete source input. Queue drops are counted
-    /// separately; word times and report spans use only the input actually admitted by the worker.
+    // The end of the stream means the worker stopped, not that everything was decoded.
     pub struct LiveWordStream {
         rx: tokio::sync::mpsc::UnboundedReceiver<Vec<Word>>,
         worker: Option<JoinHandle<()>>,
@@ -939,7 +859,7 @@ mod stream {
     }
 
     impl LiveWordStream {
-        /// Terminal facts become available after polling EOF. EOF itself means termination only.
+        // Available only after the stream has ended.
         pub fn completion(&self) -> Option<&LiveStreamCompletion> {
             self.completion.as_ref()
         }
@@ -958,8 +878,7 @@ mod stream {
             match this.rx.poll_recv(cx) {
                 Poll::Ready(None) => {
                     if this.completion.is_none() {
-                        // The sender has gone, so the worker has finished its output. A panic outside
-                        // a guarded push/finish (including destruction) still cannot look complete.
+                        // A panic outside a guarded call must not look complete either.
                         if let Some(worker) = this.worker.take()
                             && worker.join().is_err()
                         {
@@ -971,33 +890,30 @@ mod stream {
                             report: std::mem::take(&mut state.report),
                             decode_complete: state.decode_complete,
                             worker_failed: state.worker_failed,
-                            dropped: this.dropped.clone(),
+                            dropped: Arc::clone(&this.dropped),
                         });
                     }
                     Poll::Ready(None)
                 }
-                other => other,
+                Poll::Ready(Some(words)) => Poll::Ready(Some(words)),
+                Poll::Pending => Poll::Pending,
             }
         }
     }
 
-    /// Split a [`LiveTranscriber`] into a push [`LiveSink`] and a [`LiveWordStream`], running the transcriber
-    /// on a dedicated std thread. Drop the sink to flush and terminate the stream; draining the stream to
-    /// `None` joins that thread. Inspect the completion's decode facts and independent dropped count.
-    /// A single content-free terminal warning discloses incomplete output. The process's ordinary panic
-    /// hook is unchanged; this adapter never formats or logs a panic payload itself.
+    // The panic hook is left alone, and a panic's payload is never logged.
     pub fn live_word_stream(mut live: LiveTranscriber) -> (LiveSink, LiveWordStream) {
         let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<(Vec<f32>, u32)>(AUDIO_BACKLOG);
         let (words_tx, words_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Word>>();
         let dropped = Arc::new(AtomicUsize::new(0));
         let state = Arc::new(Mutex::new(StreamState::default()));
         lock_state(&state).collect(&mut live);
-        // Preserve any already-decoded words even if the worker cannot be started.
+        // Keeps decoded words even if the worker can't start.
         if let Some(words) = live.poll_words() {
-            let _ = words_tx.send(words);
+            words_tx.send(words).ok();
         }
-        let worker_state = state.clone();
-        let worker_dropped = dropped.clone();
+        let worker_state = Arc::clone(&state);
+        let worker_dropped = Arc::clone(&dropped);
         let worker = std::thread::Builder::new()
             .name("corti-live-asr".into())
             .spawn(move || {
@@ -1015,7 +931,7 @@ mod stream {
         (
             LiveSink {
                 tx: audio_tx,
-                dropped: dropped.clone(),
+                dropped: Arc::clone(&dropped),
             },
             LiveWordStream {
                 rx: words_rx,
@@ -1073,8 +989,6 @@ mod stream {
                     Plan::Empty => RegionStatus::RecognizedEmpty,
                     Plan::Failed => RegionStatus::Failed(DecodeErrorCategory::BackendFailure),
                     Plan::Partial => RegionStatus::Partial(DecodeErrorCategory::OutputTruncated),
-                    // The process's ordinary panic hook remains active. This marker is never logged
-                    // by the adapter's own terminal diagnostic.
                     Plan::Panic => panic!("synthetic worker panic hook marker"),
                 };
                 let words = if matches!(plan, Plan::Empty | Plan::Failed) {
@@ -1149,7 +1063,7 @@ mod stream {
             let live = LiveTranscriber::with_parts(
                 Arc::new(Decoder {
                     plans,
-                    calls: calls.clone(),
+                    calls: Arc::clone(&calls),
                     block_first: block,
                 }),
                 Box::new(SegmenterFixture {
@@ -1157,7 +1071,7 @@ mod stream {
                     tail,
                     pending: None,
                     ready: VecDeque::new(),
-                    flushes: flushes.clone(),
+                    flushes: Arc::clone(&flushes),
                 }),
             );
             (live, calls, flushes)
@@ -1377,7 +1291,7 @@ mod stream {
         #[test]
         fn stream_unhandled_worker_panic_keeps_known_facts_and_reports_join_failure() {
             let state = Arc::new(Mutex::new(StreamState::default()));
-            let worker_state = state.clone();
+            let worker_state = Arc::clone(&state);
             let dropped = Arc::new(AtomicUsize::new(0));
             let (words_tx, words_rx) = tokio::sync::mpsc::unbounded_channel();
             let worker = std::thread::spawn(move || {
@@ -1392,7 +1306,6 @@ mod stream {
                 state.input_frames = 1024;
                 state.last_reported_input_frame = 512;
                 words_tx.send(vec![expected(1)]).unwrap();
-                // Exercise join failure and poisoned-state recovery outside guarded native calls.
                 panic!("synthetic unhandled worker panic hook marker");
             });
             let mut stream = LiveWordStream {
@@ -1853,7 +1766,7 @@ mod tests {
                 calls: std::sync::atomic::AtomicUsize::new(0),
             });
             let mut live = LiveTranscriber::with_parts(
-                decoder.clone(),
+                Arc::<FakeDecoder>::clone(&decoder),
                 Box::new(InvalidSegmenter { start, pcm: vec![] }),
             );
             live.vad_base_samples = base;
@@ -1875,7 +1788,7 @@ mod tests {
     fn resampler_failure_preserves_fractional_time_across_recovery_checkpoint_and_rate_change() {
         for chunks in [vec![44_101], vec![1; 44_101], vec![13, 509, 43_579]] {
             let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let factory_available = available.clone();
+            let factory_available = Arc::clone(&available);
             let mut live = fake_live(None, false, true);
             live.resampler_factory = Box::new(move |rate| {
                 factory_available
@@ -1883,7 +1796,6 @@ mod tests {
                     .then(|| Resampler::new(rate))
                     .flatten()
             });
-            // Valid pending VAD audio must be flushed before the missing chunk and never bridge it.
             live.push(&[1.0; 123], 16_000);
             for chunk in chunks {
                 live.push(&vec![1.0; chunk], 44_100);
@@ -1909,7 +1821,6 @@ mod tests {
                     text: "region 2".into()
                 }]
             );
-            // A different-rate skip consumes the previous fractional remainder exactly.
             available.store(false, std::sync::atomic::Ordering::SeqCst);
             live.push(&[1.0; 2], 48_000);
             assert_eq!(live.win.fed, 32_124);
@@ -2057,7 +1968,6 @@ mod tests {
 
     #[test]
     fn unavailable_clock_cannot_emit_later_words_at_compressed_timestamps() {
-        // Invalid rate and a deliberately unrepresentable reduced denominator both fail closed.
         for rates in [
             vec![0],
             vec![
@@ -2190,19 +2100,18 @@ mod tests {
             mono.len() < rate as usize * 18,
             "authored utterance must fit one VAD region"
         );
-        // Reuse only the authored synthetic fixture, with a two-second separating pause.
         let mut three = Vec::new();
         for _ in 0..3 {
             three.extend_from_slice(&mono);
             three.resize(three.len() + rate as usize * 2, 0.0);
         }
         let baseline = Arc::new(WrappedNativeDecoder {
-            native: rec.clone(),
+            native: Arc::clone(&rec),
             fail_middle: false,
             receipts: std::sync::Mutex::new(vec![]),
         });
         let mut live = LiveTranscriber::with_parts(
-            baseline.clone(),
+            Arc::<WrappedNativeDecoder>::clone(&baseline),
             Box::new(engine::build_vad(&models, 0.5, 1.0).expect("baseline VAD")),
         );
         live.terminal.guard = Some(terminal::PINNED_GUARD);
@@ -2231,7 +2140,7 @@ mod tests {
             receipts: std::sync::Mutex::new(vec![]),
         });
         let mut live = LiveTranscriber::with_parts(
-            injected.clone(),
+            Arc::<WrappedNativeDecoder>::clone(&injected),
             Box::new(engine::build_vad(&models, 0.5, 1.0).expect("injected VAD")),
         );
         live.terminal.guard = Some(terminal::PINNED_GUARD);
@@ -2271,9 +2180,7 @@ mod tests {
         );
     }
 
-    // Diagnostics for the unchanged exact native equality gate. These helpers run only after a
-    // mismatch, publish counts/timing/hashes rather than PCM or recognized content, and cap their
-    // additional retained audio independently of a manually supplied verification WAV.
+    // Prints counts, times and hashes and never audio or words.
     const DIAGNOSTIC_MAX_SOURCE_SAMPLES: usize = 4 * 1024 * 1024;
     const DIAGNOSTIC_MAX_SECONDS: usize = 120;
     const DIAGNOSTIC_MAX_REGIONS: usize = 512;
@@ -2463,8 +2370,7 @@ mod tests {
             .as_ref()
             .zip(chunked_regions.as_ref())
             .map(|(whole, chunked)| exact_regions_equal(whole, chunked));
-        // This replay isolates native resampling/VAD. Equality here does not prove the application's
-        // actual feed_16k glue correct; that boundary remains a hypothesis if every replay stage agrees.
+        // Covers native resampling and detection only, so agreement here doesn't clear `feed_16k`.
         eprintln!("CHUNK_DIAGNOSTIC replay_regions_equal={regions_equal:?}");
 
         if let Some(region) = whole_regions
@@ -2529,26 +2435,20 @@ mod tests {
         );
     }
 
-    /// A window that spans two pushes is still released as one 512-sample window: the boundary remainder is
-    /// carried, not dropped or short-fed. Pure — no models.
     #[test]
     fn windows_span_push_boundaries() {
         let mut wb = WindowBuffer::default();
 
-        // 600 samples → one full window ready, 88 carried.
         assert_eq!(wb.extend(&vec![0.0; 600]), 1);
         assert_eq!(wb.take_windows().len(), VAD_WINDOW);
         assert_eq!(wb.buf.len(), 88);
 
-        // +500 → 588 buffered → one more full window, 76 carried.
         assert_eq!(wb.extend(&vec![0.0; 500]), 1);
         assert_eq!(wb.take_windows().len(), VAD_WINDOW);
         assert_eq!(wb.buf.len(), 76);
 
-        // Absolute time base counts only released full-window samples so far.
         assert_eq!(wb.fed, (2 * VAD_WINDOW) as u64);
 
-        // Finish releases the trailing partial and accounts for it.
         let remainder = wb.take_remainder();
         assert_eq!(remainder.len(), 76);
         assert_eq!(wb.fed, (2 * VAD_WINDOW) as u64 + 76);
@@ -2596,31 +2496,24 @@ mod tests {
         );
     }
 
-    /// Many sub-window pushes accumulate without releasing a window until the total crosses 512, and the
-    /// fed-counter only advances on release — offset accounting across pushes.
     #[test]
     fn tiny_pushes_accumulate_then_release() {
         let mut wb = WindowBuffer::default();
         for _ in 0..5 {
-            // 5 × 100 = 500 < 512 → nothing releasable yet, counter stays 0.
             assert_eq!(wb.extend(&vec![0.0; 100]), 0);
         }
         assert_eq!(wb.fed, 0);
-        // One more push tips it over 512.
-        assert_eq!(wb.extend(&vec![0.0; 100]), 1); // 600 total
+        assert_eq!(wb.extend(&vec![0.0; 100]), 1);
         assert_eq!(wb.take_windows().len(), VAD_WINDOW);
         assert_eq!(wb.fed, VAD_WINDOW as u64);
         assert_eq!(wb.buf.len(), 600 - VAD_WINDOW);
     }
 
-    /// The whole point of the carry: concatenating the released windows + final remainder across an
-    /// arbitrary push split reproduces the input exactly (no sample lost or duplicated at a seam).
     #[test]
     fn released_windows_plus_remainder_reconstruct_input() {
         let input: Vec<f32> = (0..1400).map(|i| i as f32).collect();
         let mut wb = WindowBuffer::default();
         let mut released: Vec<f32> = Vec::new();
-        // Irregular push sizes straddling window boundaries.
         for chunk in [&input[..300], &input[300..800], &input[800..1400]] {
             if wb.extend(chunk) > 0 {
                 released.extend(wb.take_windows());
@@ -2631,12 +2524,8 @@ mod tests {
         assert_eq!(wb.fed, input.len() as u64);
     }
 
-    /// Live-vs-batch equivalence on a real recording: feeding a WAV in small, boundary-straddling chunks
-    /// yields exactly the same words as one whole-channel push (which is the batch path). Gated — needs the
-    /// real Parakeet + Silero models and a speech WAV. Set `CORTI_VERIFY_ASR_ENGINE=ggml` and add
-    /// `--features ggml` to exercise the transcribe.cpp/Metal arm:
-    ///   CORTI_VERIFY_MODEL_DIR=~/Library/Caches/corti/models CORTI_VERIFY_WAV=/path/to/audio.wav \
-    ///     cargo test -p corti-transcribe-local --features ggml live_equals_batch -- --ignored --nocapture
+    // Needs the real models: set `CORTI_VERIFY_MODEL_DIR` and `CORTI_VERIFY_WAV`, and
+    // `CORTI_VERIFY_ASR_ENGINE=ggml` for the Metal engine.
     #[test]
     #[ignore = "needs real ASR/VAD models + a speech WAV; set CORTI_VERIFY_MODEL_DIR and CORTI_VERIFY_WAV"]
     fn live_equals_batch_over_chunking() {
@@ -2647,17 +2536,15 @@ mod tests {
         let (mono, rate) = verify_audio();
         let (m, rec) = verify_engine(&dir);
 
-        // Whole-channel live push, compared with both irregular pushes and the real batch entry below.
         let mut whole = LiveTranscriber::from_pinned_vad(
-            rec.clone(),
+            Arc::clone(&rec),
             engine::build_vad(&m, 0.5, 1.0).expect("vad"),
         );
         whole.push(&mono, rate);
         let words_whole = whole.finish();
 
-        // Same audio in irregular chunks straddling 512-sample window boundaries.
         let mut chunked = LiveTranscriber::from_pinned_vad(
-            rec.clone(),
+            Arc::clone(&rec),
             engine::build_vad(&m, 0.5, 1.0).expect("vad"),
         );
         let mut i = 0;
@@ -2681,7 +2568,7 @@ mod tests {
         );
         let batch_pcm = engine::resample_to_16k(&mono, rate as i32).expect("batch resampler");
         let words_batch = engine::transcribe_channel(
-            rec.clone(),
+            Arc::clone(&rec),
             engine::build_vad(&m, 0.5, 1.0).expect("batch vad"),
             &batch_pcm,
         );
@@ -2689,8 +2576,8 @@ mod tests {
             words_whole, words_batch,
             "batch preprocessing must equal live source-rate input"
         );
-        // Quantify the intentional numerical change against the old one-shot native call. This is
-        // reporting, not an equality requirement: caller-dependent rounding is the defect being fixed.
+        // Reported and not required to match: the rounding that depended on the caller is what was
+        // wrong.
         if rate != TARGET_RATE as u32
             && (8_000..=192_000).contains(&rate)
             && mono.len() <= DIAGNOSTIC_MAX_SOURCE_SAMPLES
@@ -2727,8 +2614,6 @@ mod tests {
         eprintln!("live-vs-batch equivalence OK: {} words", words_whole.len());
     }
 
-    /// A real transcribe.cpp session survives the reusable durability checkpoint added by ADR 0012: the
-    /// model stays resident, the VAD epoch resets, and post-checkpoint words remain call-relative.
     #[cfg(feature = "ggml")]
     #[test]
     #[ignore = "needs the real GGUF/VAD models + a speech WAV; set CORTI_VERIFY_MODEL_DIR and CORTI_VERIFY_WAV"]
@@ -2775,10 +2660,7 @@ mod tests {
         }
     }
 
-    /// A mid-stream sample-rate switch (source rate → 16 kHz) must flush the resampler's tail in order, not
-    /// strand it and re-emit it after all the 16 kHz audio: word offsets stay non-decreasing. Before the
-    /// flush fix the stale tail surfaced at finish() out of order. Gated — needs the real models and a
-    /// non-16 kHz speech WAV (same env as `live_equals_batch_over_chunking`).
+    // Needs the real models and a WAV that isn't 16 kHz.
     #[test]
     #[ignore = "needs real ASR/VAD models + a non-16 kHz speech WAV; set CORTI_VERIFY_MODEL_DIR and CORTI_VERIFY_WAV"]
     fn live_survives_sample_rate_switch() {
@@ -2794,12 +2676,10 @@ mod tests {
 
         let (m, rec) = verify_engine(&dir);
         let mut live = LiveTranscriber::from_pinned_vad(
-            rec.clone(),
+            Arc::clone(&rec),
             engine::build_vad(&m, 0.5, 1.0).expect("vad"),
         );
 
-        // First half at the source rate (builds a resampler), then the rest pre-resampled to 16 kHz and
-        // pushed as 16 kHz — the switch that must flush the resampler's held tail in order.
         let half = mono.len() / 2;
         live.push(&mono[..half], rate);
         let tail_16k = LinearResampler::create(rate as i32, TARGET_RATE)

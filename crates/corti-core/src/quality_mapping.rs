@@ -1,14 +1,9 @@
-//! Checked projection of processing losses and forced-boundary locations into capture epochs.
-
 use crate::{
     CaptureEpoch, QualityCause, QualityClass, QualityError, QualityRecord, QualityResolution,
     QualitySpan, QualityStage, QualityTrack,
 };
 
-/// Project a forced-boundary location envelope, not an assertion of lost audio or speech extent.
-/// The live tracker supplies the final retained input frame before its nonempty cut. This helper
-/// applies the same epoch splitting and conservative rounding as processing-loss projection, but
-/// unavailable/capped locations count only as degraded omissions and never as processing loss.
+// A location only: a forced cut is never evidence of lost audio.
 pub fn insert_retained_forced_boundary(
     record: &mut QualityRecord,
     retained_start: u64,
@@ -27,11 +22,8 @@ pub fn insert_retained_forced_boundary(
     )
 }
 
-/// Append a processing loss in fixed-rate retained-WAV coordinates to the existing quality record.
-/// Split at actual retained epoch boundaries; compressed-away source time is never included. Starts
-/// round down and ends round up, clipped to a known source boundary after rounding. Unavailable or
-/// overflowing mappings are counted as omitted processing losses rather than assigned an epoch.
-/// The caller supplies a retained interval within the WAV; this record does not store its length.
+// Starts round down and ends round up, and a mapping that can't be made counts as an omitted loss
+// rather than guessing an epoch.
 pub fn insert_retained_processing_loss(
     record: &mut QualityRecord,
     retained_start: u64,
@@ -76,7 +68,7 @@ fn insert_retained_fact(
         return omit(record, class);
     }
     let mut cursor = retained_start;
-    // At most MAX_QUALITY_EPOCHS entries. Clone the bindings so insertion may coalesce spans.
+    // Cloned because inserting may coalesce spans.
     let epochs = record.epochs.clone();
     for (index, epoch) in epochs.iter().enumerate() {
         let next = epochs.get(index + 1);
@@ -90,7 +82,7 @@ fn insert_retained_fact(
         if cursor < start {
             omit(record, class)?;
         }
-        // An omitted boundary could have changed the mapping anywhere after this known epoch.
+        // An omitted epoch could have changed the mapping anywhere after this one.
         let unknown_boundary = next.map_or(record.overflow.omitted_epochs != 0, |next| {
             epoch.id.checked_add(1) != Some(next.id)
         });
@@ -150,8 +142,8 @@ pub(crate) fn source_interval(
         .source_start_ns
         .zip(next.and_then(|next| next.source_start_ns))
     {
-        // Timestamps are floor-quantized nanoseconds. Find the last frame whose floored timestamp
-        // does not exceed the next epoch's timestamp, without comparing unrelated frame bases.
+        // Timestamps are floored nanoseconds, so find the last frame whose floored time doesn't
+        // pass the next epoch's.
         let delta_ns = u128::from(limit.checked_sub(base)?);
         let max_delta = ((delta_ns + 1) * u128::from(epoch.source_rate_hz) - 1) / 1_000_000_000;
         let boundary = epoch
