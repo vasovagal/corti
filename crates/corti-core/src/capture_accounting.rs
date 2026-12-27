@@ -1,14 +1,4 @@
-//! Allocation-free callback accounting. This module never owns PCM or writes a WAV.
-//!
-//! The adapter reserves PCM and every reported descriptor slot before copying samples, publishes
-//! PCM, then drains the admitted descriptors in order. The writer consumes only described PCM.
-//! Format observation, resampling, quality persistence and all filesystem work remain off HAL.
-//!
-//! A valid sample-clock gap supplies exact missing frames. A host-only discontinuity does not: it
-//! records unknown source loss and starts a mapped epoch, without guessed gap frames or silence.
-//! Such a host gap is compressed in retained PCM; its WAV duration is not the full source duration.
-//! Consecutive actual host observations, with a one-source-frame residual tolerance, distinguish a
-//! discontinuity from quantization/bounded drift without accumulating error from the epoch base.
+// Runs on the audio callback: nothing in the timeline may allocate, block, or touch PCM or files.
 
 use std::num::TryFromIntError;
 
@@ -25,7 +15,7 @@ pub const MAX_LOSS_FILL_SECONDS: u64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureFormat {
-    /// A control-side observation generation, bound to this callback's actual format.
+    // Bound to the format of this callback, not to the latest one observed.
     pub generation: u64,
     pub source_rate_hz: u32,
     pub mic_channels: u32,
@@ -46,8 +36,8 @@ impl CaptureFormat {
     }
 }
 
-/// `source_offset_ns` is the already-converted offset from recording start. The HAL adapter must
-/// supply the native validity flags; a value with a false flag is ignored, including zero.
+// The adapter supplies the native validity flags; a value whose flag is false is ignored, zero
+// included.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CaptureTimestamp {
     pub sample_time: f64,
@@ -58,8 +48,7 @@ pub struct CaptureTimestamp {
 
 impl CaptureTimestamp {
     fn sample_frame(self) -> Option<i64> {
-        // Beyond 2^53, f64 cannot represent successive frame counters. Fractional/nonfinite native
-        // values cannot establish an exact frame discontinuity either.
+        // Beyond 2^53 an f64 can't represent consecutive frame counts.
         (self.sample_time_valid
             && self.sample_time.is_finite()
             && self.sample_time.fract() == 0.0
@@ -79,8 +68,7 @@ pub struct CallbackInput {
     pub timestamp: CaptureTimestamp,
 }
 
-/// A transient epoch descriptor. The writer supplies the actual retained WAV base; there is no
-/// placeholder retained coordinate that could accidentally be persisted as a real mapping.
+// Carries no retained coordinate, so a placeholder can't be persisted as a real mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpochStart {
     pub id: u32,
@@ -138,8 +126,7 @@ pub struct AudioBlock {
     pub format: CaptureFormat,
 }
 
-/// A transient descriptor summary, applied to the single shared record by the writer. It is never
-/// a separate persisted quality model. Counts are deltas, drained exactly once.
+// Counts are deltas, drained exactly once into the shared record.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AccountingOverflow {
     pub omitted_epochs: u64,
@@ -152,7 +139,7 @@ impl AccountingOverflow {
         self == Self::default()
     }
 
-    /// Off-HAL: the record's bounded vectors and validation are not callback operations.
+    // Not for the audio callback: the record's vectors and validation allocate.
     pub fn apply_to(self, record: &mut QualityRecord) -> Result<(), crate::quality::QualityError> {
         record.record_omitted_spans(
             QualityClass::SourceLoss,
@@ -211,9 +198,6 @@ impl From<TryFromIntError> for AccountingError {
     }
 }
 
-/// Fixed callback storage: `PENDING` descriptors plus one overflow summary, one resynchronizing
-/// epoch and one admitted audio descriptor. Construction and every method below allocate nothing.
-/// The external SPSC descriptor ring has [`HAL_DESCRIPTOR_CAPACITY`] preallocated slots.
 pub struct CaptureTimeline<const PENDING: usize = PENDING_DESCRIPTOR_CAPACITY> {
     pending: [Option<CaptureDescriptor>; PENDING],
     pending_len: usize,
@@ -222,12 +206,11 @@ pub struct CaptureTimeline<const PENDING: usize = PENDING_DESCRIPTOR_CAPACITY> {
     format_needs_binding: bool,
     next_frame: u64,
     expected_sample: Option<i64>,
-    /// Next callback's host boundary, reanchored on every actual valid host observation. Known-format
-    /// callbacks without host flags advance an existing anchor; they never create a missing one.
-    /// Unknown formats break the anchor. Epoch-base prediction would accumulate ordinary drift.
+    // Re-anchored on every valid host time, because predicting from the epoch base would accumulate
+    // ordinary drift.
     expected_host_ns: Option<u64>,
-    /// Fractional nanoseconds at the previous callback's source rate, retained while host flags are
-    /// absent so repeated floor conversion cannot manufacture a discontinuity at a fractional rate.
+    // Kept while host times are missing, so repeated rounding can't fake a discontinuity at a
+    // fractional rate.
     expected_host_remainder: u64,
     minimum_source_ns: Option<u64>,
     loss_run_start: Option<LossRunStart>,
@@ -271,10 +254,8 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
         self.dropped
     }
 
-    /// Plan one callback using capacities available to its sole producer. The producer must reserve
-    /// all `descriptor_slots()` and `pcm_samples()` together; a rejected callback admits no PCM.
-    /// After copying/publishing admitted PCM, exhaust the returned iterator before the next callback.
-    /// Dropping an admitted iterator early leaves the state blocked rather than losing its tail.
+    // The producer reserves every slot first, publishes the PCM, then exhausts the iterator;
+    // dropping it early leaves the timeline blocked rather than losing its tail.
     pub fn plan_callback(
         &mut self,
         input: CallbackInput,
@@ -451,8 +432,8 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
                     .map_or(source_end, |minimum| minimum.max(source_end)),
             );
         }
-        // A sample anchor cannot advance in a different rate's units. If the transition has no
-        // valid sample clock, wait for a valid observation to anchor the new rate.
+        // A sample clock can't advance in another rate's units, so a new rate waits for its own
+        // valid observation.
         let sample = input
             .timestamp
             .sample_frame()
@@ -462,8 +443,7 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
                 .ok()
                 .and_then(|frames| sample.checked_add(frames))
         });
-        // Rejected callbacks still advance the host boundary. An invalid flag's supplied value is
-        // ignored; only a previously anchored, known-format interval may be advanced through it.
+        // Rejected callbacks still advance the host boundary.
         self.expected_host_ns = next_host.map(|(next, _)| next);
         self.expected_host_remainder = next_host.map_or(0, |(_, remainder)| remainder);
         Ok(CallbackAdmission {
@@ -474,8 +454,8 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
         })
     }
 
-    /// Use this when a control-side format generation cannot yet be bound to the callback. No stale
-    /// rate/layout is used to interpret its PCM. A later valid callback starts a fresh mapped epoch.
+    // For a format that can't be bound to a callback yet, because a stale layout must never
+    // interpret its PCM.
     pub fn record_unknown_format_loss(
         &mut self,
         frames: u64,
@@ -497,8 +477,7 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
         Ok(())
     }
 
-    /// Call only after destroying/stopping the IO proc, before closing the producer or flushing the
-    /// filter tail. Subsequent callbacks are rejected. This also works after arithmetic exhaustion.
+    // Call after the IO proc has stopped and before the producer closes.
     pub fn finish(&mut self) -> Result<TerminalDescriptors<'_, PENDING>, AccountingError> {
         if self.admission_open {
             return Err(AccountingError::AdmissionNotDrained);
@@ -532,9 +511,8 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
         let format_changed = input.format != current.format;
         let rate_changed = input.format.source_rate_hz != current.format.source_rate_hz;
         if self.format_needs_binding {
-            // Unknown-format frames cannot be timed through the previous epoch's rate. Bind the
-            // next known callback before admission is decided, so a rejected or terminal callback
-            // also records its loss in the new epoch. Preserve the previously published mapping.
+            // Bind the next known callback before deciding admission, so a rejected or final
+            // callback also records its loss in the new epoch.
             let offset = input.timestamp.offset().filter(|offset| {
                 self.minimum_source_ns
                     .is_none_or(|minimum| *offset >= minimum)
@@ -558,9 +536,8 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
             .and_then(|(now, expected)| {
                 (now != expected).then_some(i128::from(now) - i128::from(expected))
             });
-        // A layout generation alone does not change the sample clock's unit. Preserve a coincident
-        // jump. Across changed rates the clock domain may reset, so account unknown intervening
-        // mapping instead of interpreting the difference in either the stale or the new rate.
+        // A new layout doesn't change the clock's unit, but a new rate may reset it, so that
+        // difference is never interpreted.
         let unknown_clock_change = rate_changed && sample_delta.is_some();
         let jump = if unknown_clock_change {
             None
@@ -571,16 +548,15 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
             self.expected_host_ns
                 .zip(input.timestamp.offset())
                 .map(|(expected, observed)| {
-                    // The existing exact sample gap already accounts for this duration. Across a rate
-                    // change there is no shared sample-clock unit, so never apply that correction.
+                    // The exact sample gap already covers this duration, except across a rate
+                    // change, where the clocks share no unit.
                     let known_gap_ns = jump.filter(|jump| *jump > 0).map_or(0, |gap| {
                         (gap * 1_000_000_000 + i128::from(self.expected_host_remainder))
                             / i128::from(current.format.source_rate_hz)
                     });
                     i128::from(observed) - (i128::from(expected) + known_gap_ns)
                 });
-        // A derived one-source-frame tolerance covers integer-nanosecond quantization and bounded
-        // callback jitter. Flooring keeps the tolerance no larger than one frame; no tuning applies.
+        // One source frame of tolerance covers nanosecond rounding and callback jitter.
         let tolerance_ns = 1_000_000_000 / u64::from(current.format.source_rate_hz);
         let host_discontinuity =
             host_delta.is_some_and(|delta| delta.unsigned_abs() > u128::from(tolerance_ns));
@@ -602,9 +578,8 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
             );
         }
         if host_discontinuity {
-            // A host residual does not prove an exact missing source-frame count. Preserve a sticky
-            // source-loss fact and remap without inserting guessed silence or advancing next_frame.
-            // A simultaneous backwards sample reset already contributes this unknown-loss fact.
+            // A host residual proves loss but not how many frames, so remap without inserting
+            // silence.
             if !jump.is_some_and(|jump| jump < 0) {
                 self.omit_source_span();
             }
@@ -630,7 +605,7 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
                 });
                 self.next_frame = end;
             } else {
-                // A backwards/reset sample clock does not identify a missing interval's length.
+                // A clock that ran backwards doesn't say how long the missing interval was.
                 self.omit_source_span();
                 self.need_resync = true;
             }
@@ -651,7 +626,7 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
         } else {
             input.timestamp.offset().or(predicted)
         };
-        // A backwards host timestamp cannot repair the source mapping.
+        // A host time that ran backwards can't repair the mapping.
         let offset = offset.filter(|offset| minimum.is_none_or(|minimum| *offset >= minimum));
         let epoch = self.next_epoch(input.format, offset, reason)?;
         self.current = Some(epoch);
@@ -735,8 +710,7 @@ impl<const PENDING: usize> CaptureTimeline<PENDING> {
                 frames > u64::from(current.format.source_rate_hz) * MAX_LOSS_FILL_SECONDS
             });
         }
-        // Separate rate/layout epochs still belong to one unavailable run until audio is accepted.
-        // If its absolute duration is unknown, remap conservatively before the next audio block.
+        // Epochs with different formats still form one unavailable run until audio is accepted.
         run.source_ns
             .zip(current.time_at(span.end_frame).ok().flatten())
             .and_then(|(start, end)| end.checked_sub(start))
@@ -835,12 +809,11 @@ impl<const PENDING: usize> CallbackAdmission<'_, PENDING> {
         self.accepted
     }
 
-    /// Required PCM sample slots, including rejected callbacks (which must publish none).
+    // A rejected callback must publish none.
     pub fn pcm_samples(&self) -> u64 {
         self.pcm_samples
     }
 
-    /// Exact number of slots reserved for an accepted callback; zero if rejected.
     pub fn descriptor_slots(&self) -> usize {
         self.descriptor_slots
     }
@@ -884,17 +857,13 @@ fn increment(value: &mut u64, count: u64, saturated: &mut bool) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LossFillPlan {
-    /// Feed this many unavailable source-rate frames through the writer's existing normalization.
     pub fill_source_frames: u64,
-    /// Larger gaps need a new retained/source mapping instead of expanding the WAV.
     pub epoch_break: bool,
 }
 
 impl LossFillPlan {
-    /// Plan the entire consecutive unavailable run at one rate, even when its QualitySpans have
-    /// different causes. The writer buffers loss descriptors through the next epoch/audio boundary
-    /// before filling; planning each marker independently could exceed the ten-second limit. For
-    /// runs crossing rates, compare the complete run's duration before filling any constituent span.
+    // Plan a whole consecutive run at once: planning each marker alone could exceed the ten-second
+    // limit.
     pub fn for_gap(source_frames: u64, source_rate_hz: u32) -> Result<Self, AccountingError> {
         if source_rate_hz == 0 {
             return Err(AccountingError::InvalidFormat);
@@ -907,8 +876,7 @@ impl LossFillPlan {
     }
 }
 
-/// Checked source-to-WAV frame counts. Construct a new mapper for each rate epoch; this is timing
-/// arithmetic, not a resampler. Unchanged-rate input maps identically without touching its PCM.
+// One mapper per rate epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FractionalFrameMapper {
     source_rate_hz: u32,
@@ -1058,7 +1026,6 @@ mod tests {
     fn independent_descriptor_pressure_reserves_all_preceding_facts() {
         let mut timeline = CaptureTimeline::<64>::new().unwrap();
         rejected(&mut timeline, block(0, 100), 200, 1);
-        // Initial epoch + accumulated loss + current audio require three descriptors, although PCM fits.
         rejected(&mut timeline, block(100, 100), 200, 2);
         let admission = timeline.plan_callback(block(200, 100), 200, 3).unwrap();
         assert!(admission.accepted());
@@ -1916,7 +1883,6 @@ mod tests {
         let mut retained_frame = 0;
         let first = accepted(&mut timeline, block(0, 100));
         apply_descriptors(&mut record, &mut retained_frame, &first);
-        // The unobserved format was actually 96 kHz: these 100 frames took 1.041666... ms.
         timeline.record_unknown_format_loss(100, 200).unwrap();
         let mut lost = block(200, 100);
         lost.timestamp.source_offset_ns = 3_125_000;

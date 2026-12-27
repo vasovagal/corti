@@ -1,16 +1,4 @@
-//! AWS Transcribe (batch) backend for corti.
-//!
-//! Stages the recording in S3, runs a `StartTranscriptionJob`, polls to completion, fetches the result
-//! JSON, and parses it into a [`DiarizedTranscript`]. A 2-channel mic+tap WAV (ch0 = me / ch1 = them) is
-//! transcribed with **channel identification** so each channel maps deterministically to a speaker; a
-//! 1-channel tap-only ("webinar") WAV is transcribed as a plain single-speaker job (everything is the
-//! far-end "Them") since AWS only accepts channel identification for multi-channel audio. See
-//! `design/02-corti-transcribe.md`.
-//!
-//! The [`Transcriber`] contract is synchronous, so [`AwsTranscriber::transcribe`] drives the async AWS SDK
-//! on a private current-thread tokio runtime. The caller (the Tauri app) builds the `SdkConfig` via the
-//! standard credential chain and passes it to [`AwsTranscriber::new`]; this crate never reads the
-//! environment or resolves credentials itself.
+// Reads neither the environment nor credentials: the caller passes the `SdkConfig`.
 
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,35 +15,22 @@ mod wav;
 
 pub use error::{AwsError, Result};
 
-/// Tunables for the AWS Transcribe backend. Construct via [`AwsOptions::new`] (sets the required bucket)
-/// and override fields as needed; [`Default`] is provided for ergonomic struct-update syntax.
 #[derive(Debug, Clone)]
 pub struct AwsOptions {
-    /// S3 bucket used to stage the audio and receive the transcript JSON. **Required.**
     pub bucket: String,
-    /// Key prefix for staged objects (e.g. `corti/`).
     pub key_prefix: String,
-    /// BCP-47 language code, e.g. `en-US`.
     pub language: String,
-    /// Delete the staged `.wav` and `.json` from S3. Stable failed jobs retain both for reattachment;
-    /// unique one-shot jobs attempt cleanup on every outcome because their name cannot be rediscovered.
-    /// The app's durable pipeline sets this to `false` and calls [`AwsTranscriber::cleanup_staged`] only
-    /// after its local transcript checkpoint is durable.
+    // The app's pipeline sets this to `false` and cleans up only once its own checkpoint is
+    // durable.
     pub delete_after: bool,
-    /// How often to poll job status.
     pub poll_interval: Duration,
-    /// Give up (and error) if the job hasn't finished within this long.
     pub max_wait: Duration,
-    /// Stable Transcribe job name (normally the caller's recording id). When set, the AWS job and staged S3
-    /// objects use this name verbatim (sanitized), so a crash mid-transcribe re-attaches to the *same* job
-    /// on resume — `start` tolerates the resulting `ConflictException` and falls through to polling, instead
-    /// of paying to submit a fresh job. When `None`, a unique-per-attempt name is minted (the original
-    /// behavior), which is what you want for one-shot transcribes with no durable queue behind them.
+    // A stable name makes a resumed job re-attach instead of paying for a new one; `None` mints a
+    // unique name each time.
     pub job_name: Option<String>,
 }
 
 impl AwsOptions {
-    /// Options for `bucket`, with sensible defaults for everything else.
     pub fn new(bucket: impl Into<String>) -> Self {
         Self {
             bucket: bucket.into(),
@@ -78,7 +53,6 @@ impl Default for AwsOptions {
     }
 }
 
-/// AWS Transcribe batch backend. Build with [`AwsTranscriber::new`] from a caller-provided `SdkConfig`.
 pub struct AwsTranscriber {
     s3: aws_sdk_s3::Client,
     transcribe: aws_sdk_transcribe::Client,
@@ -96,14 +70,12 @@ fn classify_existing_job(status: Option<&TranscriptionJobStatus>) -> StableJobSt
     if status == Some(&TranscriptionJobStatus::Failed) {
         StableJobState::Failed
     } else {
-        // Queued, in-progress, completed, absent status, and future status variants all name a real job.
+        // Every other status, including ones AWS may add, still names a real job.
         StableJobState::Reusable
     }
 }
 
 impl AwsTranscriber {
-    /// Build the S3 + Transcribe clients from a caller-provided `SdkConfig` (the app runs the credential
-    /// chain and handles/logs any failures building it).
     pub fn new(sdk_config: &aws_config::SdkConfig, opts: AwsOptions) -> Self {
         Self {
             s3: aws_sdk_s3::Client::new(sdk_config),
@@ -112,8 +84,7 @@ impl AwsTranscriber {
         }
     }
 
-    /// Delete the stable job's staged input/output after a caller has durably persisted the transcript.
-    /// Both deletes are attempted; any failure is returned after the other object has also been tried.
+    // Tries both deletes even when the first one fails.
     pub fn cleanup_staged(&self, job_name: &str) -> Result<()> {
         if self.opts.bucket.is_empty() {
             return Err(AwsError::MissingBucket {
@@ -132,7 +103,6 @@ impl AwsTranscriber {
         rt.block_on(self.cleanup_objects(&in_key, &out_key))
     }
 
-    /// The full async pipeline: attach-or-stage → poll → fetch → parse → clean up.
     async fn run(&self, audio: &Path) -> Result<DiarizedTranscript> {
         if self.opts.bucket.is_empty() {
             return Err(AwsError::MissingBucket {
@@ -140,8 +110,8 @@ impl AwsTranscriber {
             });
         }
 
-        // A caller-supplied `job_name` makes the job and staged keys stable. Resolve it before touching the
-        // full WAV so retries can probe and reattach without first re-encoding/re-uploading the whole call.
+        // Resolved before reading the audio, so a retry can re-attach without encoding or uploading
+        // again.
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -157,8 +127,8 @@ impl AwsTranscriber {
                 StableJobState::Missing
             };
             if state == StableJobState::Failed {
-                // A terminally failed name can never become reusable. Delete it now and submit the same stable
-                // name afresh in this attempt rather than spending one retry merely discovering the failure.
+                // A failed name can never be reused, so free it now instead of spending a retry to
+                // find that out.
                 self.delete_terminal_job(&job).await?;
                 state = StableJobState::Missing;
             }
@@ -172,8 +142,8 @@ impl AwsTranscriber {
                 );
                 channels >= 2
             } else {
-                // AWS accepts 16-bit PCM. Only a genuinely missing job pays the full decode/re-encode/upload
-                // cost; retries of queued/in-progress/completed jobs read the small WAV header above.
+                // AWS accepts 16-bit PCM only, and only a missing job pays for the re-encode and
+                // upload.
                 let (pcm_path, sample_rate, channels) = wav::to_pcm16_temp(audio)?;
                 let upload = self.upload(&pcm_path, &in_key).await;
                 if let Err(error) = std::fs::remove_file(&pcm_path) {
@@ -191,13 +161,12 @@ impl AwsTranscriber {
                 multichannel
             };
 
-            // Poll, fetch, parse (channel-identified vs. single-speaker per `multichannel`).
             self.await_result(&job, &out_key, multichannel).await
         }
         .await;
 
-        // Stable jobs retain failed staging for reattachment. A fresh job has no durable owner or way to
-        // rediscover its unique name, so every outcome after keys are minted attempts privacy cleanup.
+        // A one-shot job has no owner who could find its unique name again, so every outcome
+        // attempts the cleanup.
         if should_cleanup_staged(
             self.opts.delete_after,
             self.opts.job_name.is_some(),
@@ -292,15 +261,13 @@ impl AwsTranscriber {
             .media(media)
             .output_bucket_name(&self.opts.bucket)
             .output_key(out_key);
-        // Channel identification requires ≥ 2 channels; a tap-only (mono) recording is a plain job that AWS
-        // returns as a single `results.items` stream (no `channel_labels`).
+        // AWS allows channel identification only with two or more channels.
         if multichannel {
             req = req.settings(Settings::builder().channel_identification(true).build());
         }
         let started = req.send().await;
 
         if let Err(err) = started {
-            // A pre-existing job with this name is fine — fall through to polling it.
             let is_conflict = err
                 .as_service_error()
                 .map(|e| e.is_conflict_exception())
@@ -365,8 +332,8 @@ impl AwsTranscriber {
                 Some(TranscriptionJobStatus::Failed) => {
                     let reason = tjob.failure_reason().unwrap_or("unknown reason");
                     tracing::error!(target: "corti::transcribe::aws", job, reason, "transcription job failed");
-                    // Only a stable durable name must be freed for retry. A fresh CLI/example attempt will
-                    // mint another name and must not acquire an unnecessary DeleteTranscriptionJob grant.
+                    // A one-shot run mints a new name anyway, so it must not need permission to
+                    // delete jobs.
                     if should_reset_terminal_job(self.opts.job_name.as_deref()) {
                         self.delete_terminal_job(job).await.map_err(|source| {
                             AwsError::ResetFailedJob {
@@ -378,7 +345,7 @@ impl AwsTranscriber {
                     }
                     return Err(AwsError::JobFailed(reason.to_owned()));
                 }
-                // Queued / InProgress / None / future variants: keep waiting.
+                // Queued, running, absent and future statuses all keep waiting.
                 _ => {
                     if Instant::now() >= deadline {
                         tracing::error!(
@@ -394,10 +361,8 @@ impl AwsTranscriber {
             }
         }
 
-        // Completed: fetch the JSON we directed to our own bucket/key and parse it. A transient fetch
-        // failure leaves the completed job/output untouched for cheap reattachment. A modeled NoSuchKey is
-        // different: the output is confirmed unavailable (possible for pre-checkpoint legacy jobs), so
-        // remove only the terminal job and let the next retry submit the same stable name afresh.
+        // A transient failure keeps the finished job for a cheap retry; a missing object frees its
+        // name so the retry can start over.
         let fetched = self
             .s3
             .get_object()
@@ -521,10 +486,7 @@ impl Transcriber for AwsTranscriber {
     }
 }
 
-/// Resolve the Transcribe job name (which also names the staged S3 objects). A caller-supplied `job_name`
-/// (normally the durable recording id) is used verbatim — sanitized — so a resumed job re-attaches to the same AWS
-/// job and re-fetches the same output key. Otherwise a unique-per-attempt name is minted from the audio
-/// stem plus a nanosecond suffix. AWS job names must match `0-9a-zA-Z._-`, hence [`sanitize`].
+// Also names the staged objects, so a resumed job finds the same output key.
 fn resolve_job_name(
     job_name: Option<&str>,
     audio_stem: Option<&str>,
@@ -557,7 +519,7 @@ fn should_reset_terminal_job(stable_job_name: Option<&str>) -> bool {
     stable_job_name.is_some()
 }
 
-/// Keep only characters AWS allows in a job name (`0-9a-zA-Z._-`); replace the rest with `-`.
+// AWS allows only `0-9a-zA-Z._-` in a job name.
 fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -587,14 +549,11 @@ mod tests {
         assert_eq!(o.key_prefix, "corti/");
         assert_eq!(o.language, "en-US");
         assert!(o.delete_after);
-        // No stable job name by default — one-shot transcribes mint a unique name per attempt.
         assert!(o.job_name.is_none());
     }
 
     #[test]
     fn resolve_job_name_prefers_supplied_stable_name() {
-        // A supplied recording id is used verbatim (sanitized), ignoring the stem + suffix, so a re-poll
-        // re-attaches to the same AWS job and output key.
         assert_eq!(
             resolve_job_name(Some("20260530-135756-slack"), Some("ignored"), 0xdead_beef),
             "20260530-135756-slack"

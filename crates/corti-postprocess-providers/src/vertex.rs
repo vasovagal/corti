@@ -29,14 +29,11 @@ pub const VERTEX_REST_ADAPTER_VERSION: u32 = 1;
 
 const MAX_VERTEX_ERROR_BODY_BYTES: usize = 256 * 1024;
 
-/// Gemini limits, used for a model whose id carries no other signal.
 const GEMINI_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
 const GEMINI_MAX_OUTPUT_TOKENS: u64 = 65_536;
 const CLAUDE_MAX_CONTEXT_TOKENS: u64 = 200_000;
 const CLAUDE_MAX_OUTPUT_TOKENS: u64 = 64_000;
 
-/// The Model Garden publisher a model is served under. Vertex fronts each publisher's own API rather than a
-/// common one, so this picks the request body, the URL verb, and the stream codec together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VertexPublisher {
     Google,
@@ -44,8 +41,8 @@ pub enum VertexPublisher {
 }
 
 impl VertexPublisher {
-    /// Derived from the id, not configured alongside it: `validate_model_id` rejects `/`, so a
-    /// `publishers/anthropic/...` prefix is not expressible, and a bare id is what operators type.
+    // Read from the id because a `publishers/anthropic/` prefix can't be written:
+    // `validate_model_id` refuses `/`.
     pub fn for_model_id(id: &str) -> Self {
         if id.starts_with("claude-") {
             Self::Anthropic
@@ -62,7 +59,7 @@ impl VertexPublisher {
     }
 }
 
-/// One memory-only ADC access-token lease. Refresh credentials and ADC file paths cannot be represented.
+// Never holds a refresh credential or a file path.
 pub struct AdcAccessToken {
     token: AccessToken,
     expires_at_unix_ms: Option<i64>,
@@ -94,16 +91,14 @@ impl fmt::Debug for AdcAccessToken {
     }
 }
 
-/// Injected Application Default Credentials seam. This crate provides no ambient ADC discovery and never
-/// reads a credential file or invokes `gcloud`; the application-owned resolver supplies memory-only leases.
+// This crate never reads a credential file or runs `gcloud`.
 pub trait AdcAccessTokenSource: Send {
     fn resolve_access_token(&mut self) -> Result<AdcAccessToken, CredentialError>;
 
     fn mark_rejected(&mut self) {}
 }
 
-/// Non-secret Vertex project routing and quota attribution. Debug output omits project identifiers because
-/// provider adapters can appear in diagnostics even though project metadata must not enter call telemetry.
+// `Debug` leaves the project out, because it must not enter call telemetry.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VertexProjectMetadata {
     project_id: String,
@@ -161,24 +156,17 @@ impl fmt::Debug for VertexProjectMetadata {
     }
 }
 
-/// How the adapter asks a Gemini model to budget its reasoning before the first answer token.
-///
-/// Corti's live rewrite is latency-bound and must emit JSON as its first text, so the default per id class
-/// keeps thinking minimal. It is a catalog fact inferred from the id, never a runtime retry: a provider that
-/// rejects the field surfaces a sanitized 400 and the operator can switch the policy to
-/// [`ThinkingPolicy::Omit`]. Claude on Vertex is untouched (thinking there is opt-in already).
+// Inferred from the id and never retried at runtime: a provider that refuses the field answers 400
+// and `ThinkingPolicy::Omit` turns it off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThinkingControl {
-    /// Send no thinking configuration and accept the model default.
     Omit,
-    /// `generationConfig.thinkingConfig.thinkingBudget` in tokens; `0` disables thinking where allowed.
     Budget(u32),
-    /// `generationConfig.thinkingConfig.thinkingLevel` for models that expose levels rather than budgets.
     Level(&'static str),
 }
 
 impl ThinkingControl {
-    /// The conservative default for an id class. Unknown ids get no control at all rather than a guess.
+    // An unknown id gets no control rather than a guess.
     pub fn inferred(model_id: &str, publisher: VertexPublisher) -> Self {
         if publisher != VertexPublisher::Google {
             return Self::Omit;
@@ -195,19 +183,15 @@ impl ThinkingControl {
     }
 }
 
-/// Adapter-wide override for the per-model thinking control, so an operator can switch it off when a
-/// provider rejects the field instead of relying on a runtime retry.
+// Lets the field be switched off when a provider refuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThinkingPolicy {
-    /// Use each model's inferred [`ThinkingControl`].
     #[default]
     Auto,
-    /// Never send a thinking configuration.
     Omit,
 }
 
-/// One exact model from an authenticated project/region capability snapshot. The provider factory, not this
-/// crate, owns how that snapshot is obtained. No alias or default model is added by the adapter.
+// Never an alias or a default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VertexModel {
     exact_model_id: ModelId,
@@ -240,9 +224,8 @@ impl VertexModel {
             publisher,
             max_context_tokens,
             max_output_tokens,
-            // Vertex Gemini models can apply implicit caching without a request cache resource. Callers must
-            // explicitly classify a verified model otherwise before selecting ProviderCacheMode::Off. Claude
-            // on Vertex caches only against an explicit prefix marker, as it does on the direct API.
+            // Gemini on Vertex can cache without being asked; Claude there caches only at an
+            // explicit marker.
             implicit_cache_may_apply: publisher == VertexPublisher::Google,
             deprecated: false,
             benchmarked_for_live: false,
@@ -260,8 +243,6 @@ impl VertexModel {
         self
     }
 
-    /// Publisher and documented limits from the id alone, for a model an operator typed rather than one the
-    /// caller has a capability snapshot for.
     pub fn inferred(exact_model_id: ModelId) -> Result<Self, VertexConfigurationError> {
         let (context, output) = match VertexPublisher::for_model_id(exact_model_id.as_str()) {
             VertexPublisher::Google => (GEMINI_MAX_CONTEXT_TOKENS, GEMINI_MAX_OUTPUT_TOKENS),
@@ -366,7 +347,6 @@ impl VertexRestAdapter {
         Ok(self)
     }
 
-    /// Override the per-model thinking control for every request this adapter sends.
     pub const fn with_thinking_policy(mut self, policy: ThinkingPolicy) -> Self {
         self.thinking_policy = policy;
         self
@@ -802,7 +782,8 @@ fn vertex_stream_url(
     } else {
         format!("{}-aiplatform.googleapis.com", metadata.region)
     };
-    // rawPredict streams SSE from the body's `"stream": true`; only generateContent needs `?alt=sse`.
+    // `rawPredict` streams when the body says `"stream": true`; only `generateContent` needs
+    // `?alt=sse`.
     let verb = match publisher {
         VertexPublisher::Google => "streamGenerateContent?alt=sse",
         VertexPublisher::Anthropic => "streamRawPredict",
@@ -978,7 +959,6 @@ impl VertexStreamState {
     }
 }
 
-/// Vertex fronts each publisher's own streaming API, so the loop is shared but the codec is not.
 enum VertexStream {
     Gemini(VertexStreamState),
     Anthropic(AnthropicStreamState),
@@ -988,8 +968,8 @@ impl VertexStream {
     fn new(publisher: VertexPublisher, max_bytes: usize) -> Self {
         match publisher {
             VertexPublisher::Google => Self::Gemini(VertexStreamState::new(max_bytes)),
-            // No expected model id: the URL path pins routing, and Vertex echoes the id it resolved to
-            // (`claude-sonnet-4-5@20250929` comes back as `claude-sonnet-4-5-20250929`).
+            // Vertex echoes the id it resolved to rather than the one in the path, so there is none
+            // to expect.
             VertexPublisher::Anthropic => {
                 Self::Anthropic(AnthropicStreamState::new(max_bytes, None))
             }
@@ -1211,9 +1191,7 @@ struct GoogleErrorEnvelope {
 
 fn vertex_error_code(status: u16, bytes: &[u8]) -> Option<ErrorCode> {
     let envelope: GoogleErrorEnvelope = serde_json::from_slice(bytes).ok()?;
-    // The Google `status` is a fixed vocabulary (INVALID_ARGUMENT, PERMISSION_DENIED, …); the free-form
-    // `message` is never logged. A 400 here is the signal that a body field (for example the thinking
-    // configuration) was refused, which the operator resolves through the adapter's thinking policy.
+    // `status` is a fixed vocabulary and safe to log; the free-form `message` is not.
     tracing::warn!(
         target: "corti::hosted",
         http_status = status,

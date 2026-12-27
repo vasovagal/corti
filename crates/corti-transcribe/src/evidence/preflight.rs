@@ -1,9 +1,5 @@
-//! Readback's first pass never owns transcript text or a collection. serde_json may allocate one
-//! reusable unescape buffer, bounded by twice the input length. Only after these checks may the
-//! typed second pass allocate owners. It also rejects unknown array shapes before any Vec exists.
-//! The retained bound is separate from the conservative parsing
-//! envelope: 16 * owned_limit + 4 * wire_limit, including enum buffering, vector growth, validation
-//! and compaction. Neither bound includes the caller's input slice, allocator overhead, or RSS.
+// The first pass allocates no rows, so a hostile file is refused before the typed pass allocates
+// anything.
 use super::*;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use std::fmt;
@@ -71,11 +67,8 @@ impl Budget {
         self.bound()
     }
     fn bound<E: de::Error>(&mut self) -> Result<(), E> {
-        // Only internally tagged enum subtrees buffer serde Content nodes. Plain typed structs,
-        // row IDs and scalar fields do not allocate one node each. Charging them as if they did
-        // rejects valid dense documents at their identical owned policy. Count the actual buffered
-        // subtrees conservatively (128 bytes/node); four owner copies cover Vec growth, compaction
-        // and validation indexes. Unescape scratch is covered by the string/wire allowance.
+        // Only internally tagged enums buffer nodes; charging every struct for them refused valid
+        // documents.
         let predicted = self
             .nodes
             .saturating_mul(128)

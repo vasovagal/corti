@@ -1,9 +1,6 @@
 use corti_postprocess::{ErrorCode, KnownTransport, ProviderDescriptor, SupportTier};
 
-/// Descriptor-only representation of Claude Free/Pro/Max subscription routing.
-///
-/// This type intentionally implements neither `ProviderAdapter` nor any connect/execute trait. Direct
-/// Anthropic API billing is represented by the separate documented Anthropic Messages adapter.
+// Implements no adapter on purpose: this route has no permission to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeSubscriptionDescriptor {
     provider: ProviderDescriptor,

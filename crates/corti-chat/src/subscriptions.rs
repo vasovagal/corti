@@ -1,32 +1,15 @@
-//! Question subscriptions: saved questions the coordinator re-asks as the transcript grows.
-//!
-//! A subscription is the generalisation of the earlier single "pinned question". Each one carries its own
-//! trigger policy (how much new speech, from whom, after how much quiet), its own context window and its
-//! own answer format; the wire lane stays `Lane::PinnedQuestion` and the subscription id rides
-//! `HostedRequest::target_id` so every call is attributable and fenced per subscription.
-//!
-//! Everything in this module is pure: presets, validation, the cheap `asked_of_me` pre-filter that decides
-//! whether a batch of "Them" rows is worth a paid call, the context window over a row ledger, and the
-//! extraction of a presentable partial answer from a streamed JSON prefix.
-
 use corti_postprocess::TranscriptRow;
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Upper bound on saved subscriptions, mirrored by the hosted document validator.
+// The hosted document's validator enforces the same bound.
 pub const MAX_SUBSCRIPTIONS: usize = 16;
-/// Upper bound on one template's UTF-8 length.
 pub const MAX_TEMPLATE_BYTES: usize = 8 * 1024;
-/// Upper bound on a streamed partial answer kept for display while a call runs.
 pub const MAX_PARTIAL_ANSWER_BYTES: usize = 16 * 1024;
-/// Default quiet period before an eligible subscription runs.
 pub const DEFAULT_QUIET_MICROS: u64 = 750_000;
-/// Default new-word threshold between runs.
 pub const DEFAULT_MIN_NEW_WORDS: u64 = 40;
-/// Default new-speech threshold between runs.
 pub const DEFAULT_MIN_NEW_SPEECH_MS: u64 = 30_000;
 
-/// Validated subscription id: `[a-z0-9-]{1,32}`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct SubscriptionId(String);
@@ -68,16 +51,12 @@ pub enum SubscriptionError {
     UnknownSubscription,
 }
 
-/// Built-in behaviours. `None` is a plain custom question with the default trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubscriptionPreset {
     None,
-    /// "What are they asking me?" — Them rows only, quick quiet period, cheap question pre-filter.
     AskedOfMe,
-    /// A running bullet list of what has been discussed.
     RunningSummary,
-    /// What is being said about one topic named in the template.
     TopicWatch,
 }
 
@@ -101,7 +80,6 @@ impl SubscriptionPreset {
         }
     }
 
-    /// The template a preset uses when the saved one is blank.
     pub const fn default_template(self) -> &'static str {
         match self {
             Self::None => "",
@@ -145,7 +123,6 @@ impl SubscriptionPreset {
     }
 }
 
-/// How an answer is laid out. Only `Bullets` may contain newlines and list markers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnswerFormat {
@@ -169,7 +146,6 @@ impl AnswerFormat {
         }
     }
 
-    /// The instruction appended to the question so the model answers in this layout.
     pub const fn instruction(self) -> &'static str {
         match self {
             Self::Paragraph => "Answer in one short plain-text paragraph.",
@@ -180,7 +156,6 @@ impl AnswerFormat {
     }
 }
 
-/// Which speakers' rows count as progress for a subscription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeakerFilter {
@@ -216,13 +191,11 @@ impl SpeakerFilter {
     }
 }
 
-/// Live rows are labelled `Me` (the owner's microphone) or `Them` (system audio); anything else is
-/// treated as another party.
+// Anything that isn't `Me` counts as another party.
 pub fn row_is_me(row: &TranscriptRow) -> bool {
     row.speaker.trim().eq_ignore_ascii_case("me")
 }
 
-/// How much of the ledger a subscription reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "window", rename_all = "snake_case")]
 pub enum ContextWindow {
@@ -241,7 +214,6 @@ impl ContextWindow {
         }
     }
 
-    /// The suffix of `ledger` this window covers. Ledger rows are in arrival order.
     pub fn select(self, ledger: &[TranscriptRow]) -> &[TranscriptRow] {
         match self {
             Self::Whole => ledger,
@@ -266,16 +238,11 @@ impl ContextWindow {
     }
 }
 
-/// When a subscription becomes eligible to run again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TriggerPolicy {
-    /// Quiet after the last relevant row before a run.
     pub quiet_micros: u64,
-    /// New words from the relevant speakers since the last run (0 = any new row).
     pub min_new_words: u64,
-    /// New covered speech since the last run; either threshold suffices.
     pub min_new_speech_ms: u64,
-    /// Minimum spacing between dispatches (0 = none).
     pub min_interval_micros: u64,
     pub on_speakers: SpeakerFilter,
 }
@@ -296,7 +263,6 @@ impl Default for TriggerPolicy {
     }
 }
 
-/// Words / covered speech / rows, counted for one speaker class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProgressCounters {
     pub words: u64,
@@ -316,7 +282,6 @@ impl ProgressCounters {
     }
 }
 
-/// Progress counters per speaker class plus when each class last advanced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProgressLedger {
     pub all: ProgressCounters,
@@ -359,8 +324,6 @@ impl ProgressLedger {
     }
 }
 
-/// Whether the progress since `baseline` satisfies `policy` (rows must have arrived, and either the
-/// word or the speech threshold must be met).
 pub fn meaningful_progress(
     policy: &TriggerPolicy,
     baseline: &ProgressLedger,
@@ -373,8 +336,6 @@ pub fn meaningful_progress(
             || after.speech_ms.saturating_sub(before.speech_ms) >= policy.min_new_speech_ms)
 }
 
-/// One saved subscription as the coordinator sees it. `template` may be blank for a preset, in which
-/// case the preset's default is used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionSpec {
     pub id: SubscriptionId,
@@ -389,7 +350,6 @@ pub struct SubscriptionSpec {
 }
 
 impl SubscriptionSpec {
-    /// A spec with a preset's defaults and no custom template.
     pub fn from_preset(id: SubscriptionId, preset: SubscriptionPreset) -> Self {
         Self {
             id,
@@ -422,7 +382,6 @@ impl SubscriptionSpec {
         Ok(())
     }
 
-    /// The saved template, or the preset's default when the saved one is blank.
     pub fn effective_template(&self) -> String {
         if self.template.trim().is_empty() {
             self.preset.default_template().to_owned()
@@ -431,8 +390,6 @@ impl SubscriptionSpec {
         }
     }
 
-    /// The full question sent to the model: the template plus the layout instruction, and for
-    /// `asked_of_me` the names the owner answers to.
     pub fn question_text(&self) -> String {
         let mut text = self.effective_template();
         if self.preset == SubscriptionPreset::AskedOfMe && !self.name_hints.is_empty() {
@@ -445,7 +402,6 @@ impl SubscriptionSpec {
         text
     }
 
-    /// Whether these changes need in-flight work canceled and the progress baseline reset.
     pub fn changes_question(&self, other: &Self) -> bool {
         self.question_text() != other.question_text()
             || self.context != other.context
@@ -462,7 +418,6 @@ pub const fn preset_title(preset: SubscriptionPreset) -> &'static str {
     }
 }
 
-/// Validate a whole set: ids unique, count bounded, every spec valid.
 pub fn validate_set(specs: &[SubscriptionSpec]) -> Result<(), SubscriptionError> {
     if specs.len() > MAX_SUBSCRIPTIONS {
         return Err(SubscriptionError::TooMany);
@@ -483,10 +438,7 @@ const INTERROGATIVES: &[&str] = &[
     "tell", "walk", "remind",
 ];
 
-/// Cheap pre-filter for `asked_of_me`: is there a question here that is plausibly directed at the
-/// owner? A question mark counts on its own; otherwise an interrogative opening must be paired with a
-/// second-person reference or one of the owner's name hints. Kept deliberately loose — false positives
-/// cost one bounded call, false negatives hide a question.
+// Loose on purpose: a false positive costs one bounded call, a false negative hides a question.
 pub fn looks_asked_of_me(text: &str, name_hints: &[String]) -> bool {
     let lowered = text.to_lowercase();
     if lowered.contains('?') {
@@ -496,8 +448,7 @@ pub fn looks_asked_of_me(text: &str, name_hints: &[String]) -> bool {
     if words.is_empty() {
         return false;
     }
-    // An interrogative within the first three words: "what do you…", "so could you…", "Xavier can
-    // you…". Later interrogatives ("I wonder what you…") are left to the question mark rule.
+    // Later interrogatives ("I wonder what you…") are left to the question mark.
     let opens_with_interrogative = words
         .iter()
         .take(3)
@@ -513,15 +464,11 @@ pub fn looks_asked_of_me(text: &str, name_hints: &[String]) -> bool {
     })
 }
 
-/// Whether any of `rows` is a Them row that passes the pre-filter.
 pub fn rows_contain_question_for_me(rows: &[TranscriptRow], name_hints: &[String]) -> bool {
     rows.iter()
         .any(|row| !row_is_me(row) && looks_asked_of_me(&row.text, name_hints))
 }
 
-/// Extract the readable part of a streamed question answer from the JSON prefix received so far. The
-/// providers stream the raw `{"schema":1,"answer":"…` object, so the display text is the decoded
-/// `answer` string up to the last complete escape. Returns `None` until the answer field has started.
 pub fn partial_answer_from_json_prefix(prefix: &str) -> Option<String> {
     let start = prefix.find("\"answer\"")?;
     let after_key = &prefix[start + "\"answer\"".len()..];

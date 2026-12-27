@@ -1,4 +1,3 @@
-//! Owned-capacity budgets, reload limits and capacity errors.
 use super::*;
 
 #[test]

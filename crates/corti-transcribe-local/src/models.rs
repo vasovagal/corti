@@ -1,57 +1,35 @@
-//! Resolve and validate the selected Parakeet ASR artifact plus shared ONNX VAD/diarization models.
-//!
-//! Layout under the model dir (default `~/Library/Caches/corti/models/`, guardrail #5 — outside any vault):
-//! ```text
-//! sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/{encoder,decoder,joiner}.int8.onnx, tokens.txt  # sherpa
-//! parakeet-tdt-0.6b-v3-Q8_0.gguf                                                    # ggml
-//! sherpa-onnx-pyannote-segmentation-3-0/model.onnx
-//! nemo_en_titanet_large.onnx           (the selected speaker-embedding model — see EMBEDDING_IDS)
-//! silero_vad.onnx
-//! ```
-//! The in-app Settings model manager downloads only the selected ASR representation plus shared/configured
-//! artifacts and verifies pinned SHA-256 digests. `fetch-models.sh` remains a sherpa development helper.
+// Kept outside any vault.
 
 use std::path::{Path, PathBuf};
 
 use crate::error::{LocalError, Result};
 
-/// Stable upstream model identities recorded in transcript provenance.
+// Recorded in transcripts, so keep them stable.
 pub const PARAKEET_MODEL_ID: &str = "nvidia/parakeet-tdt-0.6b-v3";
 pub const SEGMENTATION_MODEL_ID: &str = "pyannote/segmentation-3.0";
 pub const VAD_MODEL_ID: &str = "silero-vad";
-/// Parakeet-TDT-0.6B-v3 (multilingual, int8) — directory name as extracted from the release archive.
+// The directory name inside the release archive.
 pub const PARAKEET_DIR: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
-/// pyannote speaker-segmentation 3.0 — directory name as extracted from the release archive.
+// The directory name inside the release archive.
 pub const SEGMENTATION_DIR: &str = "sherpa-onnx-pyannote-segmentation-3-0";
-/// Silero VAD model.
 pub const VAD_FILE: &str = "silero_vad.onnx";
-/// Stable engine ids shared by config, catalog filtering, and the Settings model manager.
 pub const SHERPA_ASR_ENGINE: &str = "sherpa";
 pub const GGML_ASR_ENGINE: &str = "ggml";
-/// transcribe.cpp's official Q8_0 port of the same Parakeet-TDT model.
 pub const GGML_MODEL_ID: &str = "parakeet-ggml";
 pub const GGML_FILE: &str = "parakeet-tdt-0.6b-v3-Q8_0.gguf";
 pub const GGML_URL: &str = "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/85ac09ea12fc4b1112fa76810059364bc6adc9de/parakeet-tdt-0.6b-v3-Q8_0.gguf";
 pub const GGML_SHA256: &str = "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7";
 pub const GGML_DOWNLOAD_BYTES: u64 = 739_508_576;
 
-/// The speaker-embedding model used by far-end diarization is **runtime-selectable** among these English
-/// (VoxCeleb-trained) models — the old zh-cn model was removed (it over-clustered on English; issue #18).
-/// Each id maps to a [`ModelSpec`] in [`model_catalog`] whose `install_rel` is the on-disk filename.
-/// sherpa-onnx auto-detects the framework (NeMo / WeSpeaker / 3D-Speaker) from the `.onnx` metadata, so all
-/// three load through the same diarizer with no per-model wiring (keep the official filenames intact).
+// Keep the official file names: the framework is detected from the file, so all of them load alike.
 pub const EMBEDDING_IDS: [&str; 3] = ["titanet", "wespeaker-resnet34", "campplus-en"];
-/// Default speaker-embedding model id — NeMo TitaNet-Large, the strongest English option in the set.
 pub const DEFAULT_EMBEDDING_ID: &str = "titanet";
 
-/// Whether `id` names one of the selectable speaker-embedding models.
 pub fn is_embedding(id: &str) -> bool {
     EMBEDDING_IDS.contains(&id)
 }
 
-/// The [`ModelSpec`] for the speaker-embedding model `id`, falling back to [`DEFAULT_EMBEDDING_ID`] when `id`
-/// is empty or unknown. This is the single fallback point before an embedding path is built, so a stray value
-/// from env, config, or the webview can never produce a bogus path.
+// The only fallback, so a stray value can never become a path.
 pub fn embedding_spec(id: &str) -> ModelSpec {
     model_catalog()
         .into_iter()
@@ -59,8 +37,6 @@ pub fn embedding_spec(id: &str) -> ModelSpec {
         .unwrap_or(TITANET)
 }
 
-/// Resolved paths to sherpa-owned model files. [`discover_for`] validates only the subset the selected
-/// ASR/VAD/diarization configuration loads; the GGUF is resolved separately by `ggml::resolve_gguf`.
 #[derive(Debug, Clone)]
 pub struct Models {
     pub parakeet_encoder: PathBuf,
@@ -72,7 +48,6 @@ pub struct Models {
     pub vad: PathBuf,
 }
 
-/// The model directory: explicit override, else `~/Library/Caches/corti/models/`.
 pub fn resolve_dir(override_dir: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(d) = override_dir {
         return Ok(d);
@@ -81,17 +56,12 @@ pub fn resolve_dir(override_dir: Option<PathBuf>) -> Result<PathBuf> {
     Ok(cache.join("corti").join("models"))
 }
 
-/// Build the [`Models`] paths under `dir` and verify the required files exist, with an actionable error
-/// naming the missing files and the fetch script if not. The segmentation + embedding models are required
-/// only when `need_diarization` is set (far-end speaker splitting); the default path needs just Parakeet +
-/// VAD. `embedding_id` selects which speaker-embedding model to expect (see [`EMBEDDING_IDS`]).
+// Diarization models are required only when `need_diarization` is set.
 pub fn discover(dir: &Path, need_diarization: bool, embedding_id: &str) -> Result<Models> {
     discover_for(dir, true, need_diarization, embedding_id)
 }
 
-/// [`discover`] with an explicit ASR-engine notion: `need_parakeet = false` (the `ggml` ASR engine, ADR
-/// 0011) skips the Parakeet ONNX files — the engine's GGUF is resolved separately by `ggml::resolve_gguf`
-/// — while Silero VAD (and the diarization models when enabled) are still validated here.
+// The GGUF is resolved separately by `ggml::resolve_gguf`.
 pub fn discover_for(
     dir: &Path,
     need_parakeet: bool,
@@ -132,8 +102,6 @@ pub fn discover_for(
 }
 
 impl Models {
-    /// The model files that must exist: always VAD; the Parakeet ONNX set only for the sherpa ASR engine;
-    /// segmentation + embedding only when far-end diarization is enabled.
     fn required(&self, need_parakeet: bool, need_diarization: bool) -> Vec<&Path> {
         let mut req = vec![self.vad.as_path()];
         if need_parakeet {
@@ -152,44 +120,29 @@ impl Models {
     }
 }
 
-/// How a downloaded model artifact is installed under the model dir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactKind {
-    /// A `.tar.bz2` archive extracted into the model dir (yields a directory).
     Tarball,
-    /// A bare file placed directly in the model dir.
     File,
 }
 
-/// One downloadable model artifact: where to fetch it, its pinned digest/size, and where it lands. The
-/// single source of truth shared by the in-app model status + downloader — the in-app equivalent of
-/// `fetch-models.sh`, with checksums it lacks (issue #24; supersedes the out-of-band script's bug, #17).
+// Shared by the status view and the downloader; keep every checksum in step with its URL.
 #[derive(Debug, Clone)]
 pub struct ModelSpec {
-    /// Stable id for the UI + download command.
     pub id: &'static str,
-    /// Human-readable label.
     pub label: &'static str,
-    /// Download URL pinned to an immutable upstream release/revision.
+    // Must point at an immutable release or revision.
     pub url: &'static str,
-    /// SHA-256 of the **downloaded artifact** (the `.tar.bz2` or the bare file), pinned so a truncated or
-    /// tampered download is caught before it's installed.
+    // Of the downloaded file, archive or not, and checked before it is installed.
     pub sha256: &'static str,
-    /// Exact size of the downloaded artifact in bytes (a download-progress denominator + a sanity check
-    /// against the response's Content-Length).
     pub download_bytes: u64,
-    /// How to install the artifact (extract vs. place).
     pub kind: ArtifactKind,
-    /// Needed only when far-end diarization is enabled (segmentation + embedding); the default path needs
-    /// just the selected ASR artifact + VAD.
     pub diarize_only: bool,
-    /// `Some("sherpa" | "ggml")` for an engine-specific ASR artifact; `None` for shared VAD/diarization
-    /// artifacts. Settings uses this to avoid asking users to install both Parakeet representations.
+    // `None` means every engine needs it.
     pub asr_engine: Option<&'static str>,
-    /// Path, relative to the model dir, that this artifact installs — a directory for tarballs, a file for
-    /// bare files. Removed before a re-download so a partial install can't linger.
+    // Removed before another download, so a partial install can't stay.
     pub install_rel: &'static str,
-    /// Path, relative to the model dir, that must exist for the model to count as present (a key file).
+    // Must exist for the model to count as present.
     pub present_rel: &'static str,
 }
 
@@ -206,11 +159,7 @@ const TITANET: ModelSpec = ModelSpec {
     present_rel: "nemo_en_titanet_large.onnx",
 };
 
-/// The pinned catalog of model artifacts the local backend can use. Digests and sizes were computed from
-/// pinned sherpa-onnx/Hugging Face artifacts; keep them in lock-step with the URLs.
 pub fn model_catalog() -> Vec<ModelSpec> {
-    // URLs share the prefix `https://github.com/k2-fsa/sherpa-onnx/releases/download`, spelled in full
-    // below so each field is a plain `&'static str`.
     vec![
         ModelSpec {
             id: "parakeet",
@@ -260,9 +209,6 @@ pub fn model_catalog() -> Vec<ModelSpec> {
             install_rel: SEGMENTATION_DIR,
             present_rel: "sherpa-onnx-pyannote-segmentation-3-0/model.onnx",
         },
-        // Speaker-embedding models for far-end diarization — runtime-selectable (see EMBEDDING_IDS); the
-        // user downloads + uses one. All English (VoxCeleb-trained); the framework is auto-detected from the
-        // .onnx, so they share one diarizer with no per-model wiring.
         TITANET,
         ModelSpec {
             id: "wespeaker-resnet34",
@@ -291,9 +237,7 @@ pub fn model_catalog() -> Vec<ModelSpec> {
     ]
 }
 
-/// Catalog rows relevant to one Settings configuration: exactly one ASR representation, shared VAD,
-/// diarization segmentation, and the selected embedding. Keeping this filter next to the catalog prevents
-/// the UI from asking a GGML user to download the unused ONNX Parakeet set (or vice versa).
+// Next to the catalog so the interface never asks for a model the chosen engine doesn't use.
 pub fn model_catalog_for(asr_engine: &str, embedding_id: &str) -> Vec<ModelSpec> {
     let engine = if asr_engine.is_empty() {
         SHERPA_ASR_ENGINE

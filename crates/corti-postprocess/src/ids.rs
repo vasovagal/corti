@@ -5,7 +5,6 @@ use thiserror::Error;
 
 const MAX_IDENTIFIER_BYTES: usize = 512;
 
-/// An invalid content-free identifier supplied at a domain boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum IdentifierError {
     #[error("identifier must not be empty")]
@@ -108,40 +107,19 @@ macro_rules! string_id {
     };
 }
 
+string_id!(CallId);
+string_id!(RequestGroupId);
+string_id!(RowId);
+string_id!(TargetId);
+string_id!(ProviderId);
+string_id!(TransportId);
 string_id!(
-    /// Unique identity of one provider call.
-    CallId
-);
-string_id!(
-    /// Identity shared by chunk calls that must apply atomically.
-    RequestGroupId
-);
-string_id!(
-    /// Stable transcript row identity.
-    RowId
-);
-string_id!(
-    /// Optional aggregate target identity carried by provider events.
-    TargetId
-);
-string_id!(
-    /// Stable provider identity (for example `openai`).
-    ProviderId
-);
-string_id!(
-    /// Stable transport identity (for example `openai_api`).
-    TransportId
-);
-string_id!(
-    /// Exact provider model or snapshot identity. No aliases are substituted.
+    // Never replaced by an alias.
     ModelId
 );
-string_id!(
-    /// Opaque, Corti-local identity for an account/project configuration.
-    ConnectionScopeId
-);
+string_id!(ConnectionScopeId);
 
-/// A process incarnation used to reject events from a previous coordinator.
+// Rejects events from an earlier process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProcessEpoch(pub u64);

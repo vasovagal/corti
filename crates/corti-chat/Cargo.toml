@@ -15,7 +15,6 @@ corti-postprocess = { workspace = true }
 corti-postprocess-providers = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# Keyed request digests for the coordinator's exact-cache ordering (same pin as the app crate).
 ring = "0.17"
 thiserror = { workspace = true }
 tracing = { workspace = true }

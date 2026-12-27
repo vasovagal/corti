@@ -1,20 +1,3 @@
-//! Local on-device backend for corti — fully offline transcription on Apple Silicon.
-//!
-//! ASR model: NVIDIA Parakeet-TDT-0.6B-v3 through selectable [`Asr`] runtimes — sherpa/ONNX on CPU
-//! (compatibility default) or transcribe.cpp/GGML on Metal. sherpa also supplies Silero VAD and optional
-//! far-end diarization. corti records a 2-track WAV (ch0 = me/mic, ch1 = them/system-tap), so diarization for the
-//! me-vs-them split is just the channel: ch0 → [`Speaker::Me`], ch1 → `Speaker::Other("Them")`. The
-//! far-end channel can **optionally** be diarized into `Them 1/2/…` (pyannote-segmentation-3.0 + a
-//! runtime-selectable English speaker-embedding model, both ONNX) when [`LocalConfig::diarize_far_end`] is
-//! set — off by default. Over-clustering on English audio is tracked as issue #18; the embedding model and a
-//! [`LocalConfig::diarize_threshold`] knob are tunable to address it.
-//!
-//! Pipeline per channel: resample to 16 kHz → Silero VAD into speech regions → selected Parakeet ASR per
-//! region → map timestamped words; far-end words are attributed to diarization turns. Words are
-//! shaped into segments by the shared [`corti_transcribe::segment`] helpers and merged onto one timeline.
-//!
-//! See `design/02-corti-transcribe.md` and `design/adr/0003-local-asr-sherpa-onnx.md`.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -53,57 +36,34 @@ pub use live::{LiveEngine, LiveTranscriber};
 #[cfg(feature = "stream")]
 pub use live::{LiveSink, LiveStreamCompletion, LiveWordStream, live_word_stream};
 
-/// Where the local models live and how to run them. Built by the app from its config.
 #[derive(Debug, Clone)]
 pub struct LocalConfig {
-    /// Directory holding the model files (Parakeet, pyannote segmentation, embedding, VAD).
-    /// `None` ⇒ the default cache (`~/Library/Caches/corti/models/`), resolved by the backend.
+    // `None` uses `~/Library/Caches/corti/models/`.
     pub model_dir: Option<PathBuf>,
-    /// Local inference threads: ONNX intra-op threads and transcribe.cpp session threads. Small by default
-    /// (a short batch job → favours battery on the M1 Pro).
+    // Low by default to save battery.
     pub num_threads: i32,
-    /// Split the far-end channel (ch1) into per-speaker labels (`Them 1/2/…`) via ONNX diarization
-    /// (pyannote-segmentation-3.0 + the selected embedding model). **Off by default** — the default
-    /// attributes the whole far end to a single `Them` (like the AWS backend). When off, the segmentation +
-    /// embedding models are not required.
     pub diarize_far_end: bool,
-    /// Which English speaker-embedding model to use for far-end diarization (a [`models::EMBEDDING_IDS`] id;
-    /// unknown/empty falls back to [`models::DEFAULT_EMBEDDING_ID`]).
+    // An unknown id falls back to the default.
     pub embedding_model: String,
-    /// Diarization clustering threshold (0.0–1.0) that estimates the far-end speaker count — higher merges
-    /// more, lower splits more. Default `0.5` (sherpa-onnx's default); tune to curb over-clustering (#18).
+    // Higher gives fewer speakers.
     pub diarize_threshold: f32,
-    /// Silero VAD speech-probability threshold (0.0–1.0). Default `0.5` (Silero's default). Lower detects
-    /// more speech (fewer dropped words, more false positives on noise); higher is stricter.
+    // Lower drops fewer words but reacts more to noise.
     pub vad_threshold: f32,
-    /// Silero VAD minimum trailing silence (seconds) before a speech region is closed. Default `1.0`
-    /// (benchmark-tuned, up from Silero's 0.25). Larger keeps within-utterance pauses together so each ASR
-    /// chunk carries more context (up to the 20 s `MAX_SPEECH_SECONDS` cap); smaller splits more
-    /// aggressively at pauses, fragmenting words across chunk seams. The Planet Money sweep
-    /// (`design/06-benchmark-harness.md`) showed a monotone WER drop 0.25→1.25 (≈ −38 % relative), plateauing
-    /// ~1.0–1.5; 1.0 is the conservative pick capturing essentially all of it.
+    // Tuned by benchmark; shorter values split words across chunks.
     pub vad_min_silence: f32,
-    /// Far-end diarization speaker count: `-1` (default) auto-estimates via [`Self::diarize_threshold`];
-    /// a value `> 0` pins a known speaker count (avoids over/under-clustering, #18) when it is known a priori.
+    // `-1` estimates it from `diarize_threshold`.
     pub diarize_num_clusters: i32,
-    /// Far-end diarization minimum speech-on duration (seconds) for a segment. Default `0.3`.
     pub diarize_min_duration_on: f32,
-    /// Far-end diarization minimum silence-off duration (seconds) between segments. Default `0.5`.
     pub diarize_min_duration_off: f32,
-    /// ASR decoding method override: `None` (default) keeps sherpa-onnx's default (greedy); `Some("modified_beam_search")`
-    /// switches to beam search (use with [`Self::asr_max_active_paths`]). `None` ⇒ byte-identical to today.
+    // `None` keeps the native default.
     pub asr_decoding: Option<String>,
-    /// Beam width for `modified_beam_search` (sherpa `max_active_paths`); `None` keeps sherpa's default.
+    // `None` keeps the native default.
     pub asr_max_active_paths: Option<i32>,
-    /// Transducer blank penalty; higher discourages blank (fewer deletions, risks insertions). `None` keeps the default.
+    // Higher drops fewer words but may invent some.
     pub asr_blank_penalty: Option<f32>,
-    /// Which engine decodes VAD speech regions: `"sherpa"` (default — today's shipping ONNX path) or
-    /// `"ggml"` (ADR 0011 spike — the same Parakeet-TDT-0.6B-v3 as a GGUF via transcribe.cpp, Metal on
-    /// Apple Silicon; requires a build with the `ggml` feature, else a clear runtime error). VAD and
-    /// far-end diarization stay on sherpa-onnx either way, so this knob isolates the ASR runtime.
+    // `ggml` needs a build with that feature; anything else is an error.
     pub asr_engine: String,
-    /// Explicit GGUF path for the `ggml` engine; `None` ⇒ `<model dir>/parakeet-tdt-0.6b-v3-Q8_0.gguf`
-    /// (see `ggml::DEFAULT_GGUF_FILE`). Ignored by the `sherpa` engine.
+    // `None` uses the default file in the model directory.
     pub ggml_model: Option<PathBuf>,
 }
 
@@ -116,7 +76,7 @@ impl Default for LocalConfig {
             embedding_model: models::DEFAULT_EMBEDDING_ID.to_string(),
             diarize_threshold: 0.5,
             vad_threshold: 0.5,
-            vad_min_silence: 1.0, // benchmark-tuned (was 0.25); see field doc + design/06-benchmark-harness.md
+            vad_min_silence: 1.0,
 
             diarize_num_clusters: -1,
             diarize_min_duration_on: 0.3,
@@ -130,7 +90,6 @@ impl Default for LocalConfig {
     }
 }
 
-/// Local offline transcriber (Parakeet-TDT via the selected ASR runtime). Models load lazily on `transcribe`.
 #[derive(Debug, Clone)]
 pub struct LocalTranscriber {
     cfg: LocalConfig,
@@ -141,9 +100,7 @@ impl LocalTranscriber {
         Self { cfg }
     }
 
-    /// Validate only the files required by the selected ASR engine, VAD, and optional diarizer without
-    /// loading any model. The app's live-capture eligibility check uses this cheap path so GGML sessions do
-    /// not incorrectly require the legacy Parakeet ONNX set (and unsupported engine builds fail clearly).
+    // Loads nothing, and asks only for the files the chosen engine needs.
     pub fn validate_models(&self) -> Result<()> {
         let dir = models::resolve_dir(self.cfg.model_dir.clone())?;
         let wants_ggml = asr::wants_ggml(&self.cfg.asr_engine)?;
@@ -170,11 +127,7 @@ impl LocalTranscriber {
         Err(LocalError::GgmlNotCompiled)
     }
 
-    /// Load the models + recognizer once and return a [`LiveEngine`] for driving chunked/live transcription
-    /// (ADR 0009). When `diarize_far_end` is enabled, the same engine also loads one reusable diarizer so a
-    /// caller can diarize bounded rolling windows before durably filing them; whole-call audio is never
-    /// required. The selected ASR engine and Silero VAD are always required. Spawn one
-    /// [`LiveTranscriber`] per channel via [`LiveEngine::channel`].
+    // One diarizer serves every window, so the whole call's audio is never needed.
     pub fn live_engine(&self) -> Result<LiveEngine> {
         let dir = models::resolve_dir(self.cfg.model_dir.clone())?;
         let wants_ggml = asr::wants_ggml(&self.cfg.asr_engine)?;
@@ -208,8 +161,6 @@ impl LocalTranscriber {
         ))
     }
 
-    /// Build the runtime-selected ASR engine (the only engine-specific seam — see [`Asr`]). `wants_ggml`
-    /// comes from [`asr::wants_ggml`] so an unknown token has already errored by the time this runs.
     fn build_asr(&self, wants_ggml: bool, m: &models::Models, model_dir: &Path) -> Result<Asr> {
         if !wants_ggml {
             return Ok(Asr::Sherpa(engine::build_recognizer(
@@ -269,17 +220,15 @@ impl Transcriber for LocalTranscriber {
             &self.cfg.embedding_model,
         )?;
         if wants_ggml {
-            // Fail before decoding a call-sized WAV when the selected GGUF/build is unavailable.
+            // Fails before a long recording is decoded.
             self.validate_ggml_model(&dir)?;
         }
         let track = audio::read_two_track(audio)?;
         let threads = self.cfg.num_threads;
 
-        // One ASR engine load per job, shared across both channels (and both `LiveTranscriber`s).
         let rec = Arc::new(self.build_asr(wants_ggml, &m, &dir)?);
         let mut segments = Vec::new();
 
-        // ch0 (mic) → Me. Channel = speaker; no diarizer needed.
         if !track.mic.is_empty() {
             match engine::resample_to_16k(&track.mic, track.sample_rate) {
                 Ok(mic) => {
@@ -307,7 +256,6 @@ impl Transcriber for LocalTranscriber {
             }
         }
 
-        // ch1 (system tap) → far end.
         if !track.them.is_empty() {
             let them = match engine::resample_to_16k(&track.them, track.sample_rate) {
                 Ok(them) => Some(them),
@@ -333,7 +281,6 @@ impl Transcriber for LocalTranscriber {
                 decode_complete &= complete;
                 apply_batch_report(&mut quality, QualityTrack::Tap, report)?;
                 if self.cfg.diarize_far_end {
-                    // Opt-in: split the far end into per-speaker labels (Them 1/2/…).
                     let diar = engine::build_diarizer(
                         &m,
                         threads,
@@ -345,7 +292,6 @@ impl Transcriber for LocalTranscriber {
                     let turns = engine::diarize_channel(&diar, &them);
                     segments.extend(diarize_words(&words, &turns, SEGMENT_GAP, "Them"));
                 } else {
-                    // Default: attribute the whole far end to a single speaker (like the AWS backend).
                     let them_speaker = Speaker::Other("Them".to_string());
                     segments.extend(words_to_segments(&words, them_speaker, SEGMENT_GAP));
                 }

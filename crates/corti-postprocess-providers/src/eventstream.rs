@@ -1,9 +1,4 @@
-//! `application/vnd.amazon.eventstream` frame decoding.
-//!
-//! Bedrock's `ConverseStream` replies in AWS's binary framing rather than SSE. Frames arrive split
-//! across transport chunks, so the decoder buffers until a whole message — prelude, prelude CRC,
-//! headers, payload, message CRC — is present. A truncated or CRC-corrupt frame is
-//! [`ErrorCode::MalformedOutput`]; it is never a panic and never a silent skip.
+// A truncated or corrupt frame must fail as malformed output, never panic or be skipped.
 
 use crate::cause::coded;
 use std::fmt;
@@ -12,12 +7,10 @@ use corti_postprocess::{ErrorCode, PostprocessError};
 
 const PRELUDE_BYTES: usize = 12;
 const MESSAGE_OVERHEAD_BYTES: usize = 16;
-/// AWS's documented ceiling for one event-stream message.
+// AWS's documented limit for one message.
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 128 * 1024;
 
-/// One decoded message. Only string-valued headers are projected; other header types are parsed to
-/// advance the cursor correctly but are not exposed, because no Bedrock event needs them.
 pub(crate) struct EventStreamMessage {
     headers: Vec<(String, String)>,
     payload: Vec<u8>,
@@ -50,7 +43,8 @@ impl EventStreamMessage {
 
 impl fmt::Debug for EventStreamMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Header names are protocol constants; values and payload are provider content.
+        // Header names are protocol constants; values and payloads are provider content and stay
+        // out.
         f.debug_struct("EventStreamMessage")
             .field(
                 "header_names",
@@ -127,7 +121,7 @@ impl EventStreamDecoder {
         Ok(messages)
     }
 
-    /// A stream that ends mid-frame is malformed; partial trailing bytes are never handed back.
+    // Trailing bytes mean a frame was cut off.
     pub(crate) fn finish(&self) -> Result<(), PostprocessError> {
         if self.buffer.is_empty() {
             Ok(())
@@ -170,8 +164,7 @@ fn decode_headers(mut bytes: &[u8]) -> Result<Vec<(String, String)>, Postprocess
         bytes = bytes.get(name_len..).ok_or_else(malformed)?;
         let value_type = *bytes.first().ok_or_else(malformed)?;
         bytes = bytes.get(1..).ok_or_else(malformed)?;
-        // Fixed-width types are skipped; only strings are projected, but every width must be known
-        // or the cursor desynchronizes and later headers decode as garbage.
+        // Every width has to be known even for skipped types, or later headers decode as garbage.
         let fixed = match value_type {
             0 | 1 => Some(0),
             2 => Some(1),
@@ -207,7 +200,6 @@ fn decode_headers(mut bytes: &[u8]) -> Result<Vec<(String, String)>, Postprocess
     Ok(headers)
 }
 
-/// CRC-32 (IEEE 802.3, reflected), the checksum AWS uses for both the prelude and the whole message.
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &byte in bytes {
@@ -224,7 +216,6 @@ fn crc32(bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
-    /// Build a well-formed message with only string headers.
     fn frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
         let mut header_bytes = Vec::new();
         for (name, value) in headers {
@@ -330,8 +321,8 @@ mod tests {
                 });
                 match outcome {
                     Ok(messages) => {
-                        // A CRC collision is not expected, but if one occurs the frame must at least
-                        // still be internally consistent rather than a partially applied decode.
+                        // A collision is unlikely, but the frame must still be internally
+                        // consistent.
                         assert!(messages.len() <= 1);
                     }
                     Err(error) => assert_eq!(error.code, ErrorCode::MalformedOutput),
@@ -343,7 +334,7 @@ mod tests {
     #[test]
     fn oversized_and_inconsistent_preludes_are_rejected() {
         let mut bytes = frame(&[(":event-type", "metadata")], b"{}");
-        // headers_length larger than the message can hold.
+        // Larger than the message can hold.
         bytes[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
         let prelude_crc = crc32(&bytes[0..8]).to_be_bytes();
         bytes[8..12].copy_from_slice(&prelude_crc);
@@ -367,7 +358,6 @@ mod tests {
     #[test]
     fn non_string_header_types_advance_the_cursor_without_being_projected() {
         let mut header_bytes = Vec::new();
-        // A boolean header, then a long, then the string we actually read.
         header_bytes.extend_from_slice(&[4, b'b', b'o', b'o', b'l', 0]);
         header_bytes.extend_from_slice(&[4, b'l', b'o', b'n', b'g', 5]);
         header_bytes.extend_from_slice(&0i64.to_be_bytes());

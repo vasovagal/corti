@@ -1,10 +1,7 @@
-//! Actual caller-produced raw Echo and word-derived display stages. No classifier is rerun.
 use super::record::{empty_group, stage};
 use super::*;
 use crate::segment::CleanupDecisions;
 
-/// An actual output and its caller-supplied UTF-8 source range. The caller emits the range while
-/// iterating words; this adapter never recovers ownership by matching text or timestamps.
 /// ```compile_fail
 /// fn requires_debug<T: std::fmt::Debug>() {}
 /// requires_debug::<corti_transcribe::evidence::DerivedSegment>();
@@ -31,13 +28,11 @@ fn valid_identity(info: &RecordingIdentity) -> bool {
 }
 
 impl Ledger {
-    /// Seal one caller-side recording operation that could not produce a bounded linked group.
-    /// Use after a failed low-level append/preparation; rows/decisions count omitted evidence only.
+    // The counts cover only what was omitted.
     pub fn mark_unavailable(&mut self, rows: usize, decisions: usize) -> Result<(), Error> {
         self.record_gap(1, rows, decisions, TruncationCause::TraceUnavailable)
     }
 
-    /// Capture one actual ASR invocation before raw Echo/word-derived display transformations.
     pub fn capture(
         &mut self,
         info: RecordingIdentity,
@@ -61,8 +56,7 @@ impl Ledger {
         self.seal_recording_error(result, 1, rows.len(), 0)
     }
 
-    /// Select/order exact retained outputs, adding the protection the actual caller will use.
-    /// This stores only row references. It cannot resurrect withheld rows or clear protection.
+    // Holds references only, so it can't bring back a withheld row or clear its protection.
     pub fn assemble(
         &mut self,
         info: RecordingIdentity,
@@ -111,8 +105,6 @@ impl Ledger {
         self.seal_recording_error(result, 1, 0, 0)
     }
 
-    /// Consume decisions already made by the actual raw Echo path against this exact parent order.
-    /// The parent can be an explicit assembly; context names the actual retained comparison rows.
     pub fn record_echo(
         &mut self,
         info: RecordingIdentity,
@@ -165,9 +157,8 @@ impl Ledger {
         self.seal_recording_error(result, 1, 0, count)
     }
 
-    /// Snapshot actual pause/diarization descendants into one bounded stage. Every non-whitespace source
-    /// byte must appear exactly once and in order; timings/speaker changes follow the typed stage.
-    /// Unchanged whole rows keep their original owner. Failure seals evidence, not caller output.
+    // Every non-space byte must appear exactly once and in order; a failure seals the evidence and
+    // leaves the caller's output alone.
     pub fn derive_segments(
         &mut self,
         info: RecordingIdentity,

@@ -1,19 +1,3 @@
-//! A deliberately small durable background-job layer: a `jobs` table living in corti's queue.db,
-//! drained by the pipeline worker between (and after) its channel messages.
-//!
-//! Shape: kinds are strings, payloads are JSON; the app defines kind constants and handlers. The narrow
-//! recording APIs additionally preserve typed quality evidence and immutable origin. One-shot jobs retry with exponential backoff up to
-//! `max_attempts`, then park as `failed` (row kept for inspection/GC). Periodic jobs are per-kind
-//! singletons that reschedule themselves on completion *and* on failure — a broken sweep must tick at
-//! its period, not backoff-spam.
-//!
-//! Threading: [`Jobs`] only ever **borrows** a [`rusqlite::Connection`] (in corti, the pipeline
-//! thread's — the queue DB's single owner, see `corti-queue`). It is a temporary view, never stored.
-//!
-//! Crash recovery: a claim marks the row `running` and bumps `attempts` *before* the handler runs, so
-//! [`recover_running`](Jobs::recover_running) at startup can simply flip `running → pending, due now`
-//! — a crash-looping job still exhausts its attempt budget instead of retrying forever.
-
 mod error;
 
 use std::time::Duration;
@@ -24,7 +8,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub use error::JobsError;
 use error::{During, Result};
 
-/// Exponential backoff policy for one-shot jobs: `delay(n) = min(cap, base · 2^(n-1))`.
 #[derive(Debug, Clone, Copy)]
 pub struct Backoff {
     pub base: Duration,
@@ -32,7 +15,6 @@ pub struct Backoff {
 }
 
 impl Backoff {
-    /// Delay after the `attempts`-th failure (1-based: first failure ⇒ `base`).
     pub fn delay(&self, attempts: u32) -> Duration {
         let factor = 2u64.saturating_pow(attempts.saturating_sub(1));
         self.cap.min(Duration::from_secs(
@@ -41,31 +23,23 @@ impl Backoff {
     }
 }
 
-/// A job handed out by [`Jobs::claim_due`] — already marked `running`, `attempts` already bumped.
-/// Pass it back to exactly one of [`Jobs::complete`] / [`Jobs::fail`].
+// Goes back to exactly one of `complete` or `fail`.
 #[derive(Debug, Clone)]
 pub struct ClaimedJob {
     pub id: i64,
     pub kind: String,
     pub payload: serde_json::Value,
-    /// Attempts *including* this run (first run ⇒ 1).
     pub attempts: u32,
     pub max_attempts: u32,
-    /// `Some` ⇒ periodic singleton; `None` ⇒ one-shot.
     pub period_secs: Option<u64>,
 }
 
-/// What [`Jobs::fail`] did with the job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailOutcome {
-    /// Will run again at the contained time (backoff for one-shots, next period for periodics).
     Rescheduled { next_run_at: DateTime<Utc> },
-    /// One-shot out of attempts: parked as `failed` (row kept; see
-    /// [`delete_terminal_older_than`](Jobs::delete_terminal_older_than)).
     Exhausted,
 }
 
-/// Borrowed view over the jobs table. Construct per use via [`Jobs::new`]; never stored.
 pub struct Jobs<'c> {
     conn: &'c Connection,
 }
@@ -89,7 +63,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active_dedupe
 CREATE INDEX IF NOT EXISTS idx_jobs_due ON jobs(state, next_run_at);
 ";
 
-/// Optional settled live quality in a recording payload. Errors never include untrusted JSON values.
+// Errors must never include the untrusted payload's values.
 pub fn settled_quality(payload: &serde_json::Value) -> Result<Option<corti_core::QualityRecord>> {
     match payload.get("settled_quality") {
         None | Some(serde_json::Value::Null) => Ok(None),
@@ -99,7 +73,6 @@ pub fn settled_quality(payload: &serde_json::Value) -> Result<Option<corti_core:
     }
 }
 
-/// Add facts using the shared bounded record, without mutating the payload on validation/conflict.
 pub fn merge_settled_quality(
     payload: &mut serde_json::Value,
     incoming: &corti_core::QualityRecord,
@@ -182,13 +155,11 @@ impl<'c> Jobs<'c> {
         Self { conn }
     }
 
-    /// Create the jobs table + indexes (idempotent). Called by `corti-queue` on every open.
     pub fn ensure_schema(conn: &Connection) -> Result<()> {
         conn.execute_batch(SCHEMA).during("creating jobs schema")
     }
 
-    /// Enqueue a one-shot job, returning its id — or `None` if an identical `(kind, payload)` job is
-    /// already pending/running (the partial unique index makes re-enqueueing crash-safe and free).
+    // The partial unique index makes enqueueing the same active work a no-op.
     pub fn enqueue(
         &self,
         kind: &str,
@@ -208,11 +179,8 @@ impl<'c> Jobs<'c> {
         Ok((n == 1).then(|| self.conn.last_insert_rowid()))
     }
 
-    /// Arm existing recording work before its first side effect. Unlike generic [`Self::enqueue`],
-    /// identity is `(kind, payload.id)`, so adding origin/note metadata never creates a second active
-    /// retry. An existing origin (including its absence), first-attempt flag, claim, budget and due time
-    /// are immutable here. Note ownership and settled quality merge monotonically, including into a
-    /// parked failed job; incidental delivery never restarts exhausted work.
+    // Identity is the payload's `id`, so added note metadata never creates a second active retry,
+    // and a repeated delivery never restarts exhausted work.
     pub fn enqueue_recording(
         &self,
         kind: &str,
@@ -223,9 +191,7 @@ impl<'c> Jobs<'c> {
         self.enqueue_recording_inner(kind, payload, max_attempts, run_at, false)
     }
 
-    /// Explicit manual retry: atomically preserve the recording payload and rearm a parked failure.
-    /// Active claims/backoff remain untouched; only an already failed job gets the authorized new budget.
-    /// First-attempt permission is consumed even if the historical job was originally fresh.
+    // Only an already failed job gets a new budget; an active claim or backoff stays untouched.
     pub fn rearm_failed_recording(
         &self,
         kind: &str,
@@ -236,8 +202,7 @@ impl<'c> Jobs<'c> {
         self.enqueue_recording_inner(kind, payload, max_attempts, run_at, true)
     }
 
-    /// Queue-owned manual retry, on the same transaction as its recording-row reset. Requiring an
-    /// existing transaction prevents callers from accidentally splitting those durability authorities.
+    // Takes a transaction so the job and its recording row can't be reset separately.
     pub fn rearm_recording_in_transaction(
         &self,
         kind: &str,
@@ -343,8 +308,6 @@ impl<'c> Jobs<'c> {
         Ok(inserted)
     }
 
-    /// Read the durable recording payload without changing its claim/backoff. Active ownership takes
-    /// precedence over failed history; completed one-shot jobs retain their normal deletion behavior.
     pub fn recording_payload(
         &self,
         kind: &str,
@@ -363,9 +326,7 @@ impl<'c> Jobs<'c> {
         Ok(None)
     }
 
-    /// Ensure the per-kind periodic singleton exists, due **now** (so it also fires at startup), with
-    /// the given period. Re-registering updates the period of an existing pending row; a currently
-    /// `running` instance is left alone (it reschedules itself on completion).
+    // A running instance is left alone, because it reschedules itself on completion.
     pub fn enqueue_periodic(&self, kind: &str, period: Duration) -> Result<()> {
         let now = fmt_utc(Utc::now());
         self.conn
@@ -385,7 +346,7 @@ impl<'c> Jobs<'c> {
         Ok(())
     }
 
-    /// Claim the earliest due pending job (if any): marks it `running` and bumps `attempts`.
+    // Bumps `attempts` before the handler runs, so a crash-looping job still exhausts its budget.
     pub fn claim_due(&self, now: DateTime<Utc>) -> Result<Option<ClaimedJob>> {
         let row = self
             .conn
@@ -401,7 +362,7 @@ impl<'c> Jobs<'c> {
                         r.get::<_, String>(2)?,
                         r.get::<_, u32>(3)?,
                         r.get::<_, u32>(4)?,
-                        // SQLite integers are i64; period is always small and non-negative.
+                        // The period is always small and non-negative.
                         r.get::<_, Option<i64>>(5)?.map(|s| s as u64),
                     ))
                 },
@@ -428,8 +389,6 @@ impl<'c> Jobs<'c> {
         }))
     }
 
-    /// Mark a claimed job done: one-shots are deleted; periodics re-arm at `now + period` with a
-    /// fresh attempt budget.
     pub fn complete(&self, job: &ClaimedJob) -> Result<()> {
         match job.period_secs {
             None => {
@@ -452,8 +411,7 @@ impl<'c> Jobs<'c> {
         Ok(())
     }
 
-    /// Record a failure. One-shots with attempts left reschedule on `backoff`, else park as `failed`.
-    /// Periodics always re-arm at their period (never backoff, never exhaust).
+    // Periodic jobs never back off or exhaust: a broken sweep still ticks at its period.
     pub fn fail(&self, job: &ClaimedJob, error: &str, backoff: &Backoff) -> Result<FailOutcome> {
         let now = Utc::now();
         let reschedule = |next: DateTime<Utc>, attempts: Option<u32>| -> Result<()> {
@@ -501,7 +459,7 @@ impl<'c> Jobs<'c> {
         }
     }
 
-    /// Settle recording work without letting a stale claim erase newly merged quality or ownership.
+    // A stale claim must not erase quality or note ownership merged after it.
     pub fn fail_recording(
         &self,
         job: &ClaimedJob,
@@ -517,8 +475,7 @@ impl<'c> Jobs<'c> {
         Ok(outcome)
     }
 
-    /// Requeue a claimed one-shot even after its nominal attempt budget. Used when the artifact's terminal
-    /// state could not be persisted: parking the only active job first would violate durability.
+    // For a failure that couldn't be persisted: parking the only active job first would lose it.
     pub fn reschedule(
         &self,
         job: &ClaimedJob,
@@ -545,7 +502,6 @@ impl<'c> Jobs<'c> {
         Ok(next)
     }
 
-    /// Recording variant of [`Self::reschedule`], preserving evidence merged after the claim.
     pub fn reschedule_recording(
         &self,
         job: &ClaimedJob,
@@ -561,8 +517,6 @@ impl<'c> Jobs<'c> {
         Ok(next)
     }
 
-    /// Startup crash recovery: anything still `running` was orphaned by a crash — make it due now.
-    /// (Its claim already bumped `attempts`, so the budget still depletes.) Returns how many.
     pub fn recover_running(&self) -> Result<usize> {
         let now = fmt_utc(Utc::now());
         self.conn
@@ -574,7 +528,6 @@ impl<'c> Jobs<'c> {
             .during("recovering running jobs")
     }
 
-    /// When the next pending job is due — the pipeline loop's wake-up bound.
     pub fn next_due_at(&self) -> Result<Option<DateTime<Utc>>> {
         let next: Option<String> = self
             .conn
@@ -587,9 +540,7 @@ impl<'c> Jobs<'c> {
         next.as_deref().map(parse_utc).transpose()
     }
 
-    /// Drop any parked `failed` row for this exact `(kind, payload)`. The dedupe index only covers
-    /// active rows, so failed debris would otherwise sit next to a fresh enqueue of the same work —
-    /// call this when something (e.g. a manual retry) supersedes the old failure. Returns how many.
+    // The unique index covers active rows only, so a superseded failure has to be dropped by hand.
     pub fn delete_failed(&self, kind: &str, payload: &serde_json::Value) -> Result<usize> {
         self.conn
             .execute(
@@ -599,7 +550,6 @@ impl<'c> Jobs<'c> {
             .during("deleting failed job row")
     }
 
-    /// GC `failed` rows older than `cutoff`. Returns how many were deleted.
     pub fn delete_terminal_older_than(&self, cutoff: DateTime<Utc>) -> Result<usize> {
         self.conn
             .execute(
@@ -609,8 +559,6 @@ impl<'c> Jobs<'c> {
             .during("deleting failed job rows")
     }
 
-    /// Payload + attempts of every active (pending/running) job of `kind` — UI surface (e.g. "will
-    /// retry, attempt 2/5").
     pub fn active_for(&self, kind: &str) -> Result<Vec<(serde_json::Value, u32)>> {
         let mut stmt = self.conn.prepare(
             "SELECT payload, attempts FROM jobs WHERE kind = ?1 AND state IN ('pending','running')",
@@ -627,8 +575,7 @@ impl<'c> Jobs<'c> {
     }
 }
 
-/// Fixed-width UTC `…Z` millisecond form — lexical order equals chronological order (same canonical
-/// form as corti-queue's timestamps).
+// Fixed-width UTC, so text order is time order.
 fn fmt_utc(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -722,7 +669,6 @@ mod tests {
         );
         assert_eq!(merged["original_backend"], "local");
         assert_eq!(merged["first_batch"], false);
-        // The app may add note ownership using an older claimed payload after a newer quality merge.
         claimed.payload = json!({"id":"recording", "preferred_note":"/synthetic/owned.md", "note_canonical":true});
         let FailOutcome::Rescheduled { next_run_at } = jobs
             .fail_recording(&claimed, "synthetic_retry", &BACKOFF)
@@ -956,8 +902,8 @@ mod tests {
     fn backoff_doubles_and_caps() {
         let delays: Vec<u64> = (1..=5).map(|n| BACKOFF.delay(n).as_secs()).collect();
         assert_eq!(delays, vec![30, 60, 120, 240, 480]);
-        assert_eq!(BACKOFF.delay(10).as_secs(), 3600); // capped
-        assert_eq!(BACKOFF.delay(u32::MAX).as_secs(), 3600); // no overflow
+        assert_eq!(BACKOFF.delay(10).as_secs(), 3600);
+        assert_eq!(BACKOFF.delay(u32::MAX).as_secs(), 3600);
     }
 
     #[test]
@@ -973,7 +919,6 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        // A different payload is a different job.
         assert!(
             jobs.enqueue("retry", &json!({"id": "other"}), 5, Utc::now())
                 .unwrap()
@@ -981,7 +926,6 @@ mod tests {
         );
 
         let claimed = jobs.claim_due(Utc::now()).unwrap().unwrap();
-        // Still active while running.
         assert!(
             jobs.enqueue(&claimed.kind, &claimed.payload, 5, Utc::now())
                 .unwrap()
@@ -1170,9 +1114,9 @@ mod tests {
         jobs.enqueue("c", &json!({"n": 3}), 5, now + chrono::Duration::hours(1))
             .unwrap();
 
-        assert_eq!(jobs.claim_due(now).unwrap().unwrap().kind, "b"); // oldest due first
+        assert_eq!(jobs.claim_due(now).unwrap().unwrap().kind, "b");
         assert_eq!(jobs.claim_due(now).unwrap().unwrap().kind, "a");
-        assert!(jobs.claim_due(now).unwrap().is_none()); // c not due yet
+        assert!(jobs.claim_due(now).unwrap().is_none());
         assert_eq!(
             jobs.claim_due(now + chrono::Duration::hours(2))
                 .unwrap()
@@ -1196,7 +1140,7 @@ mod tests {
             panic!("expected reschedule, got {outcome:?}");
         };
         assert!(next_run_at > now);
-        assert!(jobs.claim_due(now).unwrap().is_none()); // backoff holds it
+        assert!(jobs.claim_due(now).unwrap().is_none());
 
         let j = jobs
             .claim_due(next_run_at + chrono::Duration::seconds(1))
@@ -1207,7 +1151,6 @@ mod tests {
             jobs.fail(&j, "boom again", &BACKOFF).unwrap(),
             FailOutcome::Exhausted
         );
-        // Parked, not deleted; no longer claimable.
         assert!(
             jobs.claim_due(now + chrono::Duration::days(1))
                 .unwrap()
@@ -1261,31 +1204,29 @@ mod tests {
         let jobs = Jobs::new(&conn);
         let period = Duration::from_secs(3600);
         jobs.enqueue_periodic("sweep", period).unwrap();
-        jobs.enqueue_periodic("sweep", period).unwrap(); // idempotent singleton
+        jobs.enqueue_periodic("sweep", period).unwrap();
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
 
-        // Due immediately (startup fire).
         let j = jobs.claim_due(Utc::now()).unwrap().unwrap();
         assert_eq!(j.period_secs, Some(3600));
         jobs.complete(&j).unwrap();
-        assert!(jobs.claim_due(Utc::now()).unwrap().is_none()); // re-armed an hour out
+        assert!(jobs.claim_due(Utc::now()).unwrap().is_none());
         let j = jobs
             .claim_due(Utc::now() + chrono::Duration::seconds(3601))
             .unwrap()
             .unwrap();
-        assert_eq!(j.attempts, 1); // complete() reset the budget
+        assert_eq!(j.attempts, 1);
 
-        // Failure also re-arms at the period — periodics never exhaust.
         let outcome = jobs.fail(&j, "sweep broke", &BACKOFF).unwrap();
         assert!(matches!(outcome, FailOutcome::Rescheduled { .. }));
         let j = jobs
             .claim_due(Utc::now() + chrono::Duration::seconds(7202))
             .unwrap()
             .unwrap();
-        assert_eq!(j.attempts, 1); // attempts reset on periodic fail too
+        assert_eq!(j.attempts, 1);
     }
 
     #[test]
@@ -1296,11 +1237,10 @@ mod tests {
             .unwrap();
         let j = jobs.claim_due(Utc::now()).unwrap().unwrap();
         assert_eq!(j.attempts, 1);
-        // "Crash": the running row is orphaned. Recover → due now, attempts kept.
         assert_eq!(jobs.recover_running().unwrap(), 1);
-        assert_eq!(jobs.recover_running().unwrap(), 0); // idempotent
+        assert_eq!(jobs.recover_running().unwrap(), 0);
         let j = jobs.claim_due(Utc::now()).unwrap().unwrap();
-        assert_eq!(j.attempts, 2); // claim bumped again — crash-loops still exhaust
+        assert_eq!(j.attempts, 2);
     }
 
     #[test]
@@ -1330,7 +1270,6 @@ mod tests {
             FailOutcome::Exhausted
         );
 
-        // Pending rows are never GC'd; the failed one goes once the cutoff passes it.
         assert_eq!(
             jobs.delete_terminal_older_than(Utc::now() - chrono::Duration::hours(1))
                 .unwrap(),
@@ -1365,7 +1304,6 @@ mod tests {
             0
         );
         assert_eq!(jobs.delete_failed("retry", &json!({"id": "x"})).unwrap(), 1);
-        // Slate is clean: the same work can be enqueued fresh.
         assert!(
             jobs.enqueue("retry", &json!({"id": "x"}), 1, Utc::now())
                 .unwrap()

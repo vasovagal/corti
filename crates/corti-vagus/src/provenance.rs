@@ -1,10 +1,5 @@
-//! Versioned provenance stored under the Corti-owned `corti` note-frontmatter key.
-//!
-//! The schema describes the generator, final live/batch path, model identities, quality-relevant effective
-//! configuration, and only hosted post-processing that actually affected filed text. It deliberately
-//! excludes credentials, cloud buckets/profiles, account/project ids, prompts, steering text, questions,
-//! usage, and cost. [`TranscriptProvenance::frontmatter_json`] is the safe cross-process payload consumed by
-//! `vagus add-note`; JSON objects are valid YAML flow mappings.
+// Never include credentials, cloud buckets or profiles, account ids, prompts, steering text,
+// questions, usage or cost.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,27 +9,21 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::Value;
 use thiserror::Error;
 
-/// Current shape of the object below the note's `corti` frontmatter key.
 pub const SCHEMA_VERSION: u32 = 2;
 const HMAC_SHA256_BASE64URL_BYTES: usize = 43;
 const MAX_METADATA_BYTES: usize = 512;
 
-/// Which input path produced the final transcript text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GenerationMode {
-    /// PCM was transcribed from the bounded capture tee while the call was in progress.
     Live,
-    /// A completed recording file was processed after capture (including live-path fallback).
     Batch,
 }
 
-/// One model plus the selected on-disk/provider representation when Corti knows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelIdentity {
-    /// Stable model/service identity.
     pub id: String,
-    /// Selected representation or artifact name, never an absolute local path.
+    // Never an absolute local path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
 }
@@ -48,7 +37,6 @@ impl ModelIdentity {
     }
 }
 
-/// Every model that can affect transcript text or speaker attribution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptModels {
     pub asr: ModelIdentity,
@@ -60,7 +48,7 @@ pub struct TranscriptModels {
     pub speaker_embedding: Option<ModelIdentity>,
 }
 
-/// HMAC-SHA-256 fingerprint safe to persist without exposing a dictionary-testable plaintext hash.
+// Keyed, because a plain hash could be tested against a dictionary.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ProvenanceFingerprint(String);
 
@@ -150,8 +138,7 @@ pub struct LiveRevisionSummary {
     pub fingerprint: ProvenanceFingerprint,
 }
 
-/// Typed metadata needed to construct applied hosted provenance. Every free-form value is bounded and every
-/// content-derived value is an opaque keyed fingerprint rather than text.
+// Every free-form value is bounded, and content appears only as a keyed fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedPostprocessDetails {
     pub provider: String,
@@ -168,8 +155,6 @@ pub struct AppliedPostprocessDetails {
     pub final_outcome: Option<FinalPostprocessOutcome>,
 }
 
-/// Hosted provenance for the text that was actually applied. `None` state has no provider/model fields by
-/// construction; a completely unrecorded `none` value is omitted from note frontmatter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppliedPostprocessProvenance {
@@ -359,21 +344,15 @@ pub enum AppliedPostprocessError {
     BlockedSupportTier,
 }
 
-/// Durable generation identity filed with one transcript.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptProvenance {
     pub schema: u32,
-    /// Corti package version compiled into the generating binary.
     pub version: String,
     pub mode: GenerationMode,
-    /// Stable backend id (`local`, `aws`, or `unknown` for a pre-schema checkpoint).
     pub backend: String,
     pub models: TranscriptModels,
-    /// Sorted, quality-relevant effective settings. Flexible so schema-1 remains readable without coupling
-    /// Vagus or old filing checkpoints to every app config field.
+    // Free-form so older schemas stay readable without tying vagus to every app setting.
     pub configuration: BTreeMap<String, Value>,
-    /// Optional schema-2 object. Omitted entirely when hosted text did not affect the note and no settled
-    /// final outcome was explicitly recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     postprocess: Option<AppliedPostprocessProvenance>,
 }
@@ -396,8 +375,8 @@ impl TranscriptProvenance {
         }
     }
 
-    /// Truthful fallback for a transcript checkpoint written before provenance existed. Never infer from
-    /// current Settings: they may have changed since ASR ran.
+    // Never infer this from current settings: they may have changed since the audio was
+    // transcribed.
     pub fn legacy_unknown(mode: GenerationMode) -> Self {
         Self {
             schema: SCHEMA_VERSION,
@@ -436,7 +415,6 @@ impl TranscriptProvenance {
         Ok(())
     }
 
-    /// JSON object passed to Vagus. The wrapper creates exactly one producer-owned top-level key.
     pub fn frontmatter_json(&self) -> serde_json::Result<String> {
         #[derive(Serialize)]
         struct Frontmatter<'a> {
@@ -446,8 +424,7 @@ impl TranscriptProvenance {
         serde_json::to_string(&Frontmatter { corti: self })
     }
 
-    /// One YAML-safe line for Corti's standalone renderer and same-note fallback rewrite. The value remains
-    /// compact JSON, which is valid YAML flow syntax and cannot inject another frontmatter field.
+    // Compact JSON is valid YAML flow syntax and can't inject another frontmatter field.
     pub fn frontmatter_line(&self) -> serde_json::Result<String> {
         self.validate().map_err(provenance_json_error)?;
         Ok(format!("corti: {}\n", serde_json::to_string(self)?))

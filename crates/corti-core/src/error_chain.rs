@@ -1,7 +1,6 @@
 use std::error::Error;
 use std::fmt;
 
-/// Prints an error followed by each of its causes, separated by `: `.
 pub struct ErrorChain<'a>(pub &'a (dyn Error + 'static));
 
 impl fmt::Display for ErrorChain<'_> {

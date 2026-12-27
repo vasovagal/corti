@@ -99,8 +99,6 @@ fn transform(
     pass: CleanupStage,
     mut edits: Vec<TextEdit>,
 ) -> Group {
-    // Generic capacity/link fixtures author a whole-string synthetic rule. Accuracy/position fixtures
-    // below supply their own precise edits from the explicitly named synthetic transformations.
     if edits.is_empty() && pass == CleanupStage::Lexicon {
         edits.push(TextEdit {
             before: ByteSpan {
@@ -744,7 +742,7 @@ fn processed_wav_cannot_claim_to_be_the_exact_live_aec_input() {
 fn unknown_identity_is_explicit_and_never_fabricated() {
     let mut group = base(1, "Synthetic unknown identity.");
     group.identity.model_hash = None;
-    // The existing provenance fingerprint uses 43 base64url bytes, not 64 hex characters.
+    // The provenance fingerprint is 43 base64url bytes, not 64 hex characters.
     group.identity.configuration_hash = Some("_".repeat(43));
     let mut ledger = Ledger::new(DEFAULT_CAP).unwrap();
     assert_eq!(ledger.append(group), Ok(Append::Retained));

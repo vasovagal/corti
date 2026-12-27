@@ -1,9 +1,4 @@
-//! The interchangeable per-region ASR stage (ADR 0011).
-//!
-//! Everything around the ASR decode — 16 kHz resampling, Silero VAD chunking, pyannote far-end
-//! diarization, word→segment shaping — is engine-agnostic and stays on sherpa-onnx. Only the decode of a
-//! single VAD speech region is behind this enum, so switching engines isolates exactly the ASR runtime
-//! (ONNX Runtime CPU vs GGML/Metal) for an apples-to-apples benchmark.
+// Only this decode differs between engines, so a benchmark compares nothing else.
 
 use corti_transcribe::decode::RegionStatus;
 use corti_transcribe::segment::Word;
@@ -11,7 +6,6 @@ use sherpa_onnx::OfflineRecognizer;
 
 use crate::engine;
 
-/// Content stays on the word path; the report carries only the status and input interval.
 #[derive(Debug, PartialEq)]
 pub(crate) struct DecodedRegion {
     pub(crate) words: Vec<Word>,
@@ -22,19 +16,14 @@ pub(crate) trait RegionDecoder: Send + Sync {
     fn decode(&self, samples_16k: &[f32], offset_sec: f64) -> DecodedRegion;
 }
 
-/// One loaded ASR engine, shared across channels via `Arc` (both variants are `Send + Sync`).
 pub enum Asr {
-    /// Parakeet-TDT-0.6B-v3 int8 via sherpa-onnx / ONNX Runtime — the shipping engine (ADR 0003).
     Sherpa(OfflineRecognizer),
-    /// The same Parakeet-TDT-0.6B-v3 as a GGUF via transcribe.cpp (GGML; Metal on Apple Silicon) — the
-    /// ADR 0011 spike engine, compiled in only with the `ggml` feature.
     #[cfg(feature = "ggml")]
     Ggml(crate::ggml::GgmlAsr),
 }
 
 impl RegionDecoder for Asr {
-    /// Decode one 16 kHz mono VAD speech region and lift its word timestamps to absolute time.
-    /// A failed region does not discard words decoded from other regions.
+    // A failed region keeps the words of the others.
     fn decode(&self, samples_16k: &[f32], offset_sec: f64) -> DecodedRegion {
         match self {
             Asr::Sherpa(rec) => engine::asr_segment(rec, samples_16k, offset_sec),
@@ -51,9 +40,7 @@ impl Asr {
     }
 }
 
-/// Parse the [`crate::LocalConfig::asr_engine`] token. Empty means "the default" (sherpa) so an unset
-/// config value never errors; an unknown token is a hard error rather than a silent fallback — in a
-/// benchmark a silent fallback would mislabel every result.
+// An unknown engine is an error, because a silent fallback would mislabel every benchmark result.
 pub(crate) fn wants_ggml(engine: &str) -> crate::Result<bool> {
     match engine {
         "" | crate::models::SHERPA_ASR_ENGINE => Ok(false),

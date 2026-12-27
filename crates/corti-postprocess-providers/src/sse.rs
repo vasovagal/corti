@@ -11,8 +11,7 @@ pub(crate) struct SseEvent {
     pub data: String,
 }
 
-/// Incremental, bounded SSE decoder that accepts LF, CRLF, and CR line endings and arbitrary byte chunk
-/// boundaries (including boundaries inside UTF-8 code points).
+// A chunk may end anywhere, including inside a UTF-8 character.
 pub(crate) struct SseDecoder {
     pending_line: Vec<u8>,
     event_lines: Vec<Vec<u8>>,
@@ -118,7 +117,6 @@ impl SseDecoder {
                     event = Some(value.to_owned());
                 }
                 "data" => data.push(value.to_owned()),
-                // `id`, `retry`, and extension fields do not affect provider event decoding.
                 _ => {}
             }
         }

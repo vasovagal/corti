@@ -10,7 +10,7 @@ use crate::{RowId, TranscriptRow};
 
 pub const REWRITE_SCHEMA_VERSION: u32 = 1;
 pub const QUESTION_SCHEMA_VERSION: u32 = 1;
-/// The only citation-free terminal answer accepted by the grounding validator.
+// The only answer the validator accepts without a citation.
 pub const EXPLICIT_NO_ANSWER: &str = "No answer in supplied transcript.";
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +119,6 @@ pub enum ValidationError {
     NonDisjointTargets,
 }
 
-/// A rewrite that has passed all-or-nothing validation against one immutable target set.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ValidatedRewrite {
     replacements: Vec<Replacement>,
@@ -140,13 +139,11 @@ impl ValidatedRewrite {
         &self.replacements
     }
 
-    /// Apply validated replacements to a copy of the same target rows, preserving all non-text fields.
     pub fn apply_to(
         &self,
         targets: &[TranscriptRow],
     ) -> Result<Vec<TranscriptRow>, ValidationError> {
-        // Fence checks remain mandatory at the coordinator, and this exact snapshot check prevents a
-        // validated replacement from being accidentally applied to changed row content/metadata.
+        // Stops a validated replacement from landing on rows that changed since.
         if targets != self.target_snapshot {
             return Err(ValidationError::InvalidTargets);
         }
@@ -329,7 +326,6 @@ pub fn parse_and_validate_question(
     })
 }
 
-/// Verify that final chunks cover every expected target exactly once and contain no other target.
 pub fn validate_disjoint_target_chunks(
     expected: &[RowId],
     chunks: &[Vec<RowId>],
@@ -360,9 +356,8 @@ fn validate_plain_text(text: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Question answers may span lines and use plain list markers (`- ` or `1. ` at a line start) so a
-/// subscription can return a running bullet list; every other control character and every other
-/// kind of markup is still refused. Rewrites stay single-line plain text.
+// Answers may use list markers and line breaks; every other control character and markup is
+// refused.
 fn validate_answer_text(text: &str) -> Result<(), ValidationError> {
     if text
         .chars()

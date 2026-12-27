@@ -1,32 +1,16 @@
-//! The transcription contract for corti: a recorded 2-track WAV → a [`DiarizedTranscript`].
-//!
-//! Backends (`corti-transcribe-aws`, `corti-transcribe-local`) implement [`Transcriber`]; the rest of
-//! the pipeline is backend-agnostic. The diarized-Markdown renderer lives in `corti-core`
-//! ([`DiarizedTranscript::to_markdown`]), so backends only produce the struct.
-//!
-//! See `design/02-corti-transcribe.md` for the AWS/local plans and the 2-track diarization prior
-//! (ch0 = me, ch1 = them).
-
 use std::path::Path;
 
 use corti_core::{DiarizedTranscript, QualityRecord, RecordingMeta};
 
-/// Checked source-frame policy for deferred live filing boundaries.
 pub mod boundary;
 
-/// Content-free decode outcomes and checked mapping back to capture quality.
 pub mod decode;
 
-/// Local-only canonical timing, original ASR rows, and reversible cleanup evidence.
 pub mod evidence;
 
-/// Shared reconciliation helpers (word grouping, speaker merge, diarization attribution) used by the
-/// concrete backends to shape timestamped words into a [`DiarizedTranscript`], plus the deterministic
-/// [`segment::cleanup`] pass every path runs over the merged timeline.
 pub mod segment;
 
-/// A transcript and the settled quality of this invocation. `decode_complete` describes only this
-/// actual decode, independently of source loss, legacy capture coverage or historical live failures.
+// Covers only this decode, not losses in capture or earlier live failures.
 #[derive(Debug, Clone)]
 pub struct TranscriptionOutcome {
     pub transcript: DiarizedTranscript,
@@ -34,10 +18,8 @@ pub struct TranscriptionOutcome {
     pub decode_complete: bool,
 }
 
-/// Turns a recording into a diarized, timestamped transcript.
-///
-/// Synchronous by design: corti transcribes *after* the call, off the UI thread, so a blocking call keeps
-/// this contract free of `async-trait`/`tokio`. Async backends (AWS) run a private runtime internally.
+// Blocking on purpose: it runs after the call and off the UI thread, which keeps async out of the
+// trait.
 pub trait Transcriber {
     type Error: std::error::Error + Send + Sync + 'static;
 
@@ -47,8 +29,6 @@ pub trait Transcriber {
         meta: &RecordingMeta,
     ) -> Result<DiarizedTranscript, Self::Error>;
 
-    /// Quality-aware additive contract. Backends with region-level outcomes override this method;
-    /// existing whole-file backends preserve their contract and the supplied capture history.
     fn transcribe_with_quality(
         &self,
         audio: &Path,

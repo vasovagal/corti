@@ -36,7 +36,6 @@ const CHATGPT_MODEL_LIST: &str = r#"{
 const ANTHROPIC_MODEL_ID: &str = "claude-haiku-4-5-20251001";
 const VERTEX_MODEL_ID: &str = "gemini-synthetic-001";
 const VERTEX_CLAUDE_MODEL_ID: &str = "claude-sonnet-4-5@20250929";
-/// Vertex echoes the id it resolved to, not the one the request asked for.
 const VERTEX_CLAUDE_RESOLVED_MODEL_ID: &str = "claude-sonnet-4-5-20250929";
 const VERTEX_PROJECT_ID: &str = "synthetic-project";
 const VERTEX_REGION: &str = "us-central1";
@@ -198,7 +197,6 @@ enum Script {
         content_type: &'static str,
         chunks: Vec<Vec<u8>>,
     },
-    /// A modelled AWS error reply, which carries its shape name in `x-amzn-errortype`.
     AwsError {
         status: u16,
         error_type: &'static str,
@@ -281,7 +279,7 @@ impl HttpTransport for FakeTransport {
         let mut secret_headers = Vec::new();
         for header in request.headers() {
             if header.value().is_secret() {
-                // Assert the trusted transport can access the synthetic value, but never retain it.
+                // Shows that the transport can read the value, without keeping it.
                 assert!(!header.value().expose_to_transport().is_empty());
                 secret_headers.push(header.name().to_owned());
             } else {
@@ -543,7 +541,6 @@ fn openai_stream() -> Vec<Vec<u8>> {
             }
         }),
     ));
-    // Split inside both SSE framing and JSON strings.
     vec![
         wire[..37].to_vec(),
         wire[37..113].to_vec(),
@@ -634,7 +631,6 @@ fn anthropic_stream() -> Vec<Vec<u8>> {
     anthropic_stream_for(ANTHROPIC_MODEL_ID)
 }
 
-/// The same stream the direct API sends, under whichever model id the server reports.
 fn anthropic_stream_for(model: &str) -> Vec<Vec<u8>> {
     let output = r#"{"schema":1,"replacements":[{"row_id":"r-000001","text":"Synthetic corrected sentence."}]}"#;
     let split = output.find("corrected").unwrap();
@@ -1731,8 +1727,6 @@ const _: () = {
     assert!(CLAUDE_SUBSCRIPTION_ADAPTER_BLOCKED);
 };
 
-// ----- Amazon Bedrock -----
-
 const BEDROCK_REGION: &str = "us-east-1";
 const BEDROCK_MODEL_ID: &str = "anthropic.claude-sonnet-4-20250514-v1:0";
 const BEDROCK_PROFILE_ID: &str = "us.anthropic.claude-sonnet-4-20250514-v1:0";
@@ -1799,7 +1793,7 @@ struct FakeWallClock;
 
 impl WallClock for FakeWallClock {
     fn unix_seconds(&self) -> i64 {
-        // 2026-08-18T20:00:00Z — fixed so every signature in these tests is reproducible.
+        // Fixed at 2026-08-18T20:00:00Z so every signature here is the same on each run.
         1_787_097_600
     }
 }
@@ -1865,7 +1859,6 @@ fn bedrock_adapter_with_session(
     (handle, state, adapter)
 }
 
-/// Encode one `vnd.amazon.eventstream` frame with string headers, as Bedrock sends them.
 fn bedrock_frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = !0u32;
@@ -1910,7 +1903,6 @@ fn bedrock_event(event_type: &str, payload: Value) -> Vec<u8> {
     )
 }
 
-/// A complete forced-tool-use stream whose tool input is the rewrite output object.
 fn bedrock_stream() -> Vec<Vec<u8>> {
     let fragments = [
         r#"{"schema":1,"replace"#,
@@ -1970,7 +1962,6 @@ fn bedrock_catalog_merges_foundation_models_and_inference_profiles_region_tagged
         .iter()
         .map(|model| model.exact_model_id.as_str())
         .collect::<Vec<_>>();
-    // Image-output, non-streaming, and inactive-profile entries are all filtered out.
     assert_eq!(
         ids,
         [BEDROCK_MODEL_ID, "anthropic.claude-v2", BEDROCK_PROFILE_ID]
@@ -1993,7 +1984,6 @@ fn bedrock_catalog_merges_foundation_models_and_inference_profiles_region_tagged
             .iter()
             .all(|model| model.capabilities.structured_output)
     );
-    // LEGACY lifecycle is surfaced as deprecated rather than hidden.
     assert!(!catalog.models[0].deprecated);
     assert!(catalog.models[1].deprecated);
     assert!(!catalog.models[2].deprecated);
@@ -2011,7 +2001,6 @@ fn bedrock_catalog_merges_foundation_models_and_inference_profiles_region_tagged
     );
     assert!(captured[0].url.contains("byOutputModality=TEXT"));
     assert!(captured[1].url.contains("/inference-profiles?"));
-    // Every control-plane call is SigV4 signed; the signature never appears as a public header.
     for request in &captured {
         assert_eq!(request.secret_headers, ["authorization"]);
     }
@@ -2057,7 +2046,6 @@ fn bedrock_converse_stream_shape_yields_text_deltas_and_terminal_usage() {
         terminal.cache,
         corti_postprocess::CacheObservation::ProviderRead
     );
-    // Live-lane parity: the tool input streams as ordinary text deltas.
     assert_eq!(
         sink.text(),
         r#"{"schema":1,"replacements":[{"row_id":"r-000001","text":"Synthetic cleaned sentence."}]}"#
@@ -2079,7 +2067,6 @@ fn bedrock_converse_stream_shape_yields_text_deltas_and_terminal_usage() {
     let captured = handle.captured();
     let converse = captured.last().unwrap();
     assert_eq!(converse.method, HttpMethod::Post);
-    // The model id's colon is percent-encoded once on the wire.
     assert!(
         converse
             .url
@@ -2248,7 +2235,6 @@ fn bedrock_in_stream_exceptions_are_sanitized_and_reject_the_credential_once() {
 fn bedrock_truncated_and_corrupt_frames_fail_closed_without_applying_partial_text() {
     let complete = bedrock_stream().concat();
 
-    // A stream cut mid-frame is malformed, never a partially applied rewrite.
     let (_, _, mut adapter) = bedrock_adapter(vec![
         Script::json(BEDROCK_FOUNDATION_MODELS),
         Script::json(BEDROCK_INFERENCE_PROFILES),
@@ -2269,7 +2255,6 @@ fn bedrock_truncated_and_corrupt_frames_fail_closed_without_applying_partial_tex
         .unwrap_err();
     assert_eq!(error.code, corti_postprocess::ErrorCode::MalformedOutput);
 
-    // A CRC-corrupt frame is likewise malformed output, not a panic.
     let mut corrupt = complete.clone();
     let index = corrupt.len() / 2;
     corrupt[index] ^= 0xFF;
@@ -2396,8 +2381,6 @@ fn bedrock_adapter_debug_never_renders_credentials_or_content() {
     assert!(!rendered.contains("AKID"));
     assert!(!rendered.contains("synthetic-fixture-secret-access-key"));
 }
-
-// ----- Phase 2: thinking/reasoning controls, body flags, served-model leniency -----
 
 #[test]
 fn served_model_suffixes_are_accepted_but_siblings_are_refused() {
@@ -2535,8 +2518,7 @@ fn vertex_gemini_thinking_control_follows_the_id_class_and_the_adapter_policy() 
             model_id,
             ProviderCacheMode::UnavoidableImplicit,
         );
-        // The served model in the shared fixture does not match these ids; only the request body
-        // matters here, and it is captured before the response is parsed.
+        // The response names another model on purpose: only the captured request matters here.
         adapter
             .execute(
                 &request,

@@ -1,5 +1,4 @@
-//! One integration test process measures actual allocator-facing bytes for identical synthetic rows.
-//! This is not RSS: allocator bookkeeping and pages retained by the allocator are excluded.
+// Counts bytes asked of the allocator, not the process's memory.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -184,8 +183,6 @@ fn actual_owned_and_temporary_allocations_stay_within_documented_envelopes() {
             }
             let owned = ledger.owned_bytes();
             assert!(owned <= DEFAULT_OWNED_CAP);
-            // The adapter's new captured owners, moved legacy decisions and stage/trace scratch are
-            // bounded separately from the pre-existing caller pipeline's input/output allocations.
             assert!(cleanup_peak < 4 * DEFAULT_OWNED_CAP);
             let ((), write_peak, write_us) =
                 measure(|| ledger.write_json(std::io::sink()).unwrap());

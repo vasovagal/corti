@@ -1,4 +1,4 @@
-//! Terminal processing certificate for the pinned fresh Silero detector, not an accuracy claim.
+// Certifies processing for the pinned fresh detector, not accuracy.
 use super::*;
 
 pub(super) const PINNED_GUARD: usize = 575 + 2 * 576 + 4000;
@@ -49,7 +49,7 @@ impl TerminalState {
 }
 
 impl LiveTranscriber {
-    /// Count every native Accept, including ordinary/batch real input and retained replay.
+    // Counts every native call, replays included.
     pub(super) fn accept_native_pcm(&mut self, pcm: &[f32]) {
         let next = self
             .terminal
@@ -69,7 +69,7 @@ impl LiveTranscriber {
         self.vad.accept(pcm);
     }
 
-    /// Bounded evidence only for destructive legacy resets, which cannot use terminal-only padding.
+    // Only for older resets, which can't use padding at the end.
     pub(super) fn retain_reset_tail(&mut self, pcm: &[f32]) {
         let position = self.output_position();
         let tail = &mut self.terminal;
@@ -197,8 +197,8 @@ impl LiveTranscriber {
                 self.vad.flush();
                 self.drain_regions();
                 if !self.terminal.ownership_valid || !self.clock_available {
-                    // The failing admission/mapping already recorded this loss; do not fabricate a
-                    // second source span or conceal it by granting a current-epoch certificate.
+                    // The failure already recorded this loss, so don't add another span or certify
+                    // the epoch.
                     if let Some(state) = &mut self.boundary {
                         state.failed = Some(reason);
                     }
@@ -217,8 +217,8 @@ impl LiveTranscriber {
             return;
         }
 
-        // R stays immutable. P>=B+A-575 and future starts>=P-5152. With A>=R-B+5727,
-        // all real samples have been processed and every future new region starts at/after R.
+        // With at least 5727 samples past the real end, all real audio has been processed and any
+        // new region starts after it.
         self.terminal.clip_end = Some(real_end);
         for chunk in [0.0; PINNED_GUARD][..guard].chunks(VAD_WINDOW) {
             if let Some(state) = &mut self.boundary {

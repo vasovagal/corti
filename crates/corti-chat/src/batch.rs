@@ -1,39 +1,17 @@
-//! Never-drop accumulation of finalized live rows into bounded hosted rewrite batches.
-//!
-//! The coordinator used to target only the newest row batch and superseded anything queued, so a
-//! rewrite that took longer than the gap between two VAD regions was thrown away and its rows never
-//! rewritten. [`LiveBatcher`] replaces that with a pure, clock-driven accumulator:
-//!
-//! - rows accumulate while a Live call is outstanding and form the *next* batch when it completes;
-//! - a batch dispatches once the transcript has been quiet for `quiet_micros`, or the oldest pending
-//!   row has waited `max_wait_micros`, or the batch is full — and never more often than
-//!   `min_interval_micros`;
-//! - a batch always carries at least its head row, even when that row alone exceeds `max_bytes`, so an
-//!   oversized row is sent alone rather than stalling everything behind it;
-//! - lag is bounded: when the backlog exceeds `max_backlog_rows` or `max_backlog_age_micros`, the oldest
-//!   pending rows are released to the caller as raw so the live view never falls minutes behind.
-//!
-//! The batcher owns no rows, only caller-supplied keys (the app uses ledger indices), and knows nothing
-//! about providers, so it tests with a manual clock.
+// Rows are never dropped: they gather while a call is outstanding and form the next batch when it
+// completes.
 
 use std::collections::VecDeque;
 
-/// Timing and size policy for one session's live rewrite batching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveBatchPolicy {
-    /// Dispatch once no new row has arrived for this long.
     pub quiet_micros: u64,
-    /// Dispatch regardless of quiet once the oldest pending row has waited this long.
     pub max_wait_micros: u64,
-    /// Minimum spacing between two dispatches.
     pub min_interval_micros: u64,
-    /// Maximum rows per batch.
     pub max_rows: usize,
-    /// Byte budget per batch (the head row is always included even when it alone exceeds it).
+    // The head row always goes, even when it alone exceeds this.
     pub max_bytes: usize,
-    /// Backlog beyond which the oldest pending rows are released as raw.
     pub max_backlog_rows: usize,
-    /// Pending age beyond which rows are released as raw.
     pub max_backlog_age_micros: u64,
 }
 
@@ -52,8 +30,6 @@ impl Default for LiveBatchPolicy {
 }
 
 impl LiveBatchPolicy {
-    /// Dispatch on every push with no timing, keeping the size caps and the outstanding-batch rule.
-    /// Tests that drive the service synchronously use this; production uses [`Default`].
     pub fn immediate() -> Self {
         Self {
             quiet_micros: 0,
@@ -63,7 +39,6 @@ impl LiveBatchPolicy {
         }
     }
 
-    /// Whether any timing applies at all.
     pub const fn is_immediate(&self) -> bool {
         self.quiet_micros == 0 && self.max_wait_micros == 0 && self.min_interval_micros == 0
     }
@@ -76,7 +51,6 @@ struct Pending<T> {
     pushed_at_micros: u64,
 }
 
-/// Rows that could not be kept pending and were released to the caller as raw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleasedBacklog<T> {
     pub items: Vec<T>,
@@ -89,7 +63,6 @@ pub enum BacklogReleaseReason {
     TooOld,
 }
 
-/// See the module documentation.
 #[derive(Debug)]
 pub struct LiveBatcher<T> {
     policy: LiveBatchPolicy,
@@ -132,7 +105,6 @@ impl<T> LiveBatcher<T> {
         self.released_rows
     }
 
-    /// Append newly finalized rows (in transcript order) with their UTF-8 byte sizes.
     pub fn push(&mut self, items: impl IntoIterator<Item = (T, usize)>, now_micros: u64) {
         let mut pushed = false;
         for (item, bytes) in items {
@@ -148,8 +120,7 @@ impl<T> LiveBatcher<T> {
         }
     }
 
-    /// Return rows from a batch that could not be submitted for a transient reason to the *front* of the
-    /// queue, in their original order, keeping their original arrival time so max-wait still applies.
+    // Keeps the original arrival time, so the longest wait still applies to rows that come back.
     pub fn give_back(
         &mut self,
         items: impl IntoIterator<Item = (T, usize)>,
@@ -168,10 +139,7 @@ impl<T> LiveBatcher<T> {
         }
     }
 
-    /// The next batch, if one is due. `outstanding` says whether a Live call is already queued, active,
-    /// or awaiting application; while it is, nothing dispatches and rows keep accumulating.
-    ///
-    /// The returned batch's `pushed_at_micros` is the arrival time of its head row, for `give_back`.
+    // Nothing dispatches while a call is outstanding.
     pub fn take_due(&mut self, now_micros: u64, outstanding: bool) -> Option<Batch<T>> {
         if outstanding || self.pending.is_empty() {
             return None;
@@ -223,8 +191,6 @@ impl<T> LiveBatcher<T> {
         })
     }
 
-    /// Enforce the backlog bounds: rows beyond `max_backlog_rows`, or older than
-    /// `max_backlog_age_micros`, are released from the front so the caller can leave them raw.
     pub fn release_overdue(&mut self, now_micros: u64) -> Option<ReleasedBacklog<T>> {
         let mut items = Vec::new();
         let mut reason = None;
@@ -251,13 +217,11 @@ impl<T> LiveBatcher<T> {
         Some(ReleasedBacklog { items, reason })
     }
 
-    /// Drop everything pending (session end); returns the released rows for accounting.
     pub fn drain_all(&mut self) -> Vec<T> {
         self.last_push_at_micros = None;
         self.pending.drain(..).map(|pending| pending.item).collect()
     }
 
-    /// When the next timing edge could make a batch due, for callers that pick a wake-up timeout.
     pub fn next_due_at(&self) -> Option<u64> {
         let oldest = self.pending.front()?.pushed_at_micros;
         let quiet_due = self
@@ -272,12 +236,10 @@ impl<T> LiveBatcher<T> {
     }
 }
 
-/// One dispatchable batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch<T> {
     pub items: Vec<T>,
     pub bytes: usize,
-    /// Arrival time of the head row, to hand back on `give_back`.
     pub pushed_at_micros: u64,
 }
 
@@ -315,7 +277,6 @@ mod tests {
         let mut batcher = batcher();
         let mut now = 0;
         batcher.push(rows([1]), now);
-        // Rows keep arriving every 300 ms, so the quiet period never elapses.
         for id in 2..=7 {
             now += 300_000;
             batcher.push(rows([id]), now);
@@ -332,7 +293,6 @@ mod tests {
         let first = batcher.take_due(0, false).unwrap();
         assert_eq!(first.items, (1..=8).collect::<Vec<_>>());
         assert_eq!(batcher.pending_len(), 3);
-        // Spacing: the overflow waits for min_interval, then quiet applies.
         assert!(batcher.take_due(100_000, false).is_none());
         let second = batcher.take_due(500_000, false).unwrap();
         assert_eq!(second.items, vec![9, 10, 11]);
@@ -443,7 +403,6 @@ mod tests {
         assert_eq!(batcher.next_due_at(), Some(1_700_000));
         assert!(batcher.take_due(1_700_000, false).is_some());
         batcher.push(rows([3]), 1_750_000);
-        // min_interval (1_950_000) is later than quiet (2_150_000)? No: quiet wins here.
         assert_eq!(batcher.next_due_at(), Some(2_150_000));
     }
 }

@@ -8,7 +8,8 @@ use crate::chatgpt::ChatGptStoreError;
 use crate::common::CacheKeyError;
 use crate::transport::{AccessTokenError, HttpBuildError};
 
-/// An error whose description can't carry a credential, a transcript or a provider body.
+// Implement only for an error whose message can't carry a credential, a transcript or a provider's
+// response.
 pub(crate) trait SafeCause {
     fn describe(&self) -> String;
 }
@@ -54,7 +55,6 @@ impl SafeCause for base64::DecodeError {
     }
 }
 
-/// Logs `cause` where a sanitized outcome replaces it, then hands the outcome back.
 pub(crate) fn coded<C: Display>(cause: &impl SafeCause, outcome: C) -> C {
     tracing::warn!(
         target: "corti::hosted",

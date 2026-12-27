@@ -1,9 +1,5 @@
-//! Injected provider and credential edges for hosted transcript post-processing.
-//!
-//! Documented OpenAI, native ChatGPT subscription, Anthropic, Vertex, and Bedrock adapters run only through
-//! injected HTTP, clock, credential, and storage seams. The crate provides no ambient credential discovery
-//! and launches no model server. Claude subscription routing is descriptor-only and blocked. Provider bodies
-//! and credentials are excluded from public error and debug representations.
+// Credentials, HTTP and clocks are injected, and none of them may appear in an error or `Debug`
+// output.
 
 #![forbid(unsafe_code)]
 
@@ -70,8 +66,7 @@ pub use corti_postprocess::{
     ProviderTerminal, VERTEX_UNARMED_WARNING,
 };
 
-/// Claude Free/Pro/Max routing has a blocked descriptor but no credential, connect, or execute adapter
-/// without written Anthropic permission.
+// Needs written permission from Anthropic before an adapter may exist.
 pub const CLAUDE_SUBSCRIPTION_ADAPTER_BLOCKED: bool = true;
 
 #[cfg(test)]

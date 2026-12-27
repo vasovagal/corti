@@ -1,8 +1,4 @@
-//! Test-only comparison of the always-copy wrapper and a borrowed-full-packet alternative.
-//!
-//! Both retain the same native filter, 512-source-frame packet phase, and final flush schedule.
-//! The alternative is deliberately not a production path: exact native results and timings on the
-//! pinned target are prerequisites for considering it. No ASR model or recorded audio is needed.
+// Not a production path: it needs exact native results and timings first.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -118,7 +114,6 @@ impl PacketResampler for BorrowedPackets {
             output.extend(self.native.resample(&self.packet[..self.filled], false));
             self.filled = 0;
         }
-        // The pinned native resampler resets its history when an empty call flushes the epoch.
         output.extend(self.native.resample(&[], true));
         output
     }
@@ -133,7 +128,7 @@ fn generated_pcm(len: usize) -> Vec<f32> {
     (0..len)
         .map(|index| {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            // Dyadic values avoid platform-dependent transcendental fixture generation.
+            // Exact binary fractions, so every platform gets the same fixture.
             let noise = ((state >> 9) as i32 - 4_194_304) as f32 / 8_388_608.0;
             match index % 1024 {
                 0 => 0.75,
@@ -149,7 +144,6 @@ fn generated_pcm(len: usize) -> Vec<f32> {
 fn native_reference(input: &[f32], rate: i32) -> Vec<f32> {
     let native = LinearResampler::create(rate, TARGET_RATE).expect("native reference resampler");
     let mut output = Vec::new();
-    // Independent of both wrappers: chunks includes the final partial packet, always non-flushing.
     for packet in input.chunks(PACKET_FRAMES) {
         output.extend(native.resample(packet, false));
     }
@@ -217,7 +211,6 @@ fn borrowed_packets_match_native_and_production_across_chunks_tails_and_offsets(
                 &expected,
                 &format!("batch rate={rate} tail={tail}"),
             );
-            // Keep one allocation and shift the same PCM by 0..8 floats (0..32 bytes).
             let mut padded = vec![0.0; input.len() + 8];
             for offset in 0..=8 {
                 padded[offset..offset + input.len()].copy_from_slice(&input);
@@ -230,7 +223,6 @@ fn borrowed_packets_match_native_and_production_across_chunks_tails_and_offsets(
                 for chunking in CHUNKINGS {
                     let mut production = Resampler::new(rate).expect("production resampler");
                     let mut borrowed = BorrowedPackets::new(rate).expect("borrowed resampler");
-                    // Repeat on the same instances to verify native and packet-phase reset.
                     for epoch in 0..2 {
                         let context = format!(
                             "rate={rate} tail={tail} offset={offset} chunks={} epoch={epoch}",
@@ -301,7 +293,6 @@ fn timed_epoch<R: PacketResampler>(
     let output = match reused {
         Some(resampler) => run_epoch(resampler, black_box(input), chunking),
         None => {
-            // Includes construction and native destruction, plus the full returned-PCM path.
             let mut resampler = R::new(rate).expect("benchmark resampler");
             run_epoch(&mut resampler, black_box(input), chunking)
         }
@@ -311,7 +302,7 @@ fn timed_epoch<R: PacketResampler>(
 }
 
 fn fixture_fnv1a64(input: &[f32]) -> u64 {
-    // Identity metadata only; all correctness comparisons inspect every sample's bits.
+    // For identification only: every comparison checks each sample's bits.
     input.iter().fold(0xcbf2_9ce4_8422_2325, |hash, sample| {
         sample
             .to_bits()
@@ -356,10 +347,7 @@ fn distribution(samples: &[u128]) -> (u128, u128, u128) {
     )
 }
 
-/// Run alone on the pinned native target with `--ignored --nocapture --test-threads=1`.
-/// This is a fixed, model-free microbenchmark, not an ASR latency or RSS measurement. Returned PCM
-/// allocations, native calls and native allocations remain in both timed paths. Only staging capacity
-/// is directly observed; operation/copy counts below are derived from the packet schedule.
+// Run it alone with `--ignored --nocapture --test-threads=1`.
 #[test]
 #[ignore = "bounded native benchmark; run separately and preserve JSON output"]
 fn benchmark_production_against_borrowed_packets() {
@@ -373,7 +361,6 @@ fn benchmark_production_against_borrowed_packets() {
                 let mut production = Resampler::new(rate).expect("production benchmark resampler");
                 let mut borrowed =
                     BorrowedPackets::new(rate).expect("borrowed benchmark resampler");
-                // Equal unmeasured warm-up also establishes reuse semantics before collecting times.
                 assert_exact(
                     &run_epoch(&mut production, &input, chunking),
                     &expected,

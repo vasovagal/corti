@@ -1,10 +1,4 @@
-//! Bounded observation of normalized/downmixed pre-AEC mic and tap samples.
-//!
-//! The caller owns one tracker per input/stage for the entire traversal (including live windows).
-//! Feed actual retained offsets and CaptureEpoch bindings before AEC or mismatch padding. Numerical
-//! unavailable fill is never observation; None availability is legacy/unknown and observes nothing.
-//! Publish into the carried QualityRecord and persist that same record through existing authority.
-//! No tracker method establishes audio durability or authorizes fallback, recovery, or note writes.
+// Feed the real pre-AEC samples, before mismatch padding: a numerical fill is never an observation.
 
 #[cfg(test)]
 use crate::FarReference;
@@ -14,7 +8,7 @@ use crate::{
     QualityRecord, QualityResolution, QualitySpan, QualityTrack,
 };
 
-// Accepted approach NOTE: five one-second bins and -60 dBFS; these remain uncalibrated diagnostics.
+// Uncalibrated: five one-second bins at -60 dBFS are diagnostics, not a decision threshold.
 pub const UNCALIBRATED_MIC_ACTIVE_DBFS: f64 = -60.0;
 pub const UNCALIBRATED_MIC_ACTIVE_MEAN_SQUARE: f64 = 0.000_001;
 pub const UNCALIBRATED_SUSTAINED_SECONDS: u8 = 5;
@@ -35,15 +29,13 @@ struct Block<'a> {
     start: u64,
     mic: &'a [f32],
     tap: &'a [f32],
-    // Existing CaptureChunk convention: empty means all frames available.
-    // A nonempty bitmap must cover every input frame exactly.
+    // Empty means every frame is available; otherwise it covers the input frames exactly.
     unavailable: &'a [bool],
     availability_known: bool,
 }
 
-/// Ephemeral retained-frame interval. An adapter must insert FarReferenceSilent /
-/// DegradedOnly / Tap / its actual stage in the EXISTING QualityRecord, after mapping.
-/// This is not a durable carrier or a source/completeness certificate.
+// Neither durable nor a completeness certificate: an adapter has to map it into the
+// `QualityRecord`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SuspectedRun {
     epoch: Epoch,
@@ -118,8 +110,8 @@ pub enum ActivityInputError {
     PositionOverflow,
 }
 
-/// No heap fields or recording-length history. Counters are local diagnostics, not
-/// quantities to sum across retries/snapshots. Only boolean facts are union candidates.
+// Counts are local diagnostics and must not be summed across retries; only the boolean facts can be
+// unioned.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Activity {
     epoch: Option<Epoch>,
@@ -186,7 +178,6 @@ impl Activity {
             return Err(ActivityInputError::PositionOverflow);
         };
         if frames == 0 {
-            // An empty push carries no observed timeline or epoch transition.
             return Ok(());
         }
         if self.epoch != Some(epoch) {
@@ -233,8 +224,7 @@ impl Activity {
                 self.close_run(emit);
                 self.candidate_seconds = 0;
             }
-            // Reference availability describes tap observations independently of mic
-            // activity. Missing/invalid mic breaks suspicion, not valid tap history.
+            // A missing or invalid mic breaks the suspicion, not the valid tap history.
             if !available || tap_unknown {
                 self.zero_seconds = 0;
             }
@@ -257,7 +247,7 @@ impl Activity {
                 }
             }
             self.bin.frames += 1;
-            self.cursor += 1; // Whole-block endpoint was checked before any admission.
+            self.cursor += 1;
             if self.bin.frames == epoch.rate {
                 self.complete_bin(epoch, emit);
             }
@@ -350,8 +340,8 @@ impl Activity {
         self.candidate_seconds = 0;
     }
 
-    /// Caller supplies the authoritative terminal retained endpoint, not merely the
-    /// observed cursor. None means abort/missing verdict. Repeated finish is inert.
+    // The caller supplies the authoritative end; `None` records an aborted traversal rather than
+    // guessing from the cursor.
     fn finish(&mut self, expected_end: Option<u64>, emit: &mut impl FnMut(SuspectedRun) -> bool) {
         if self.closed {
             return;
@@ -375,8 +365,7 @@ fn increment(counter: &mut u64, saturated: &mut bool) {
     }
 }
 
-/// Borrowed real pre-AEC samples. Empty Some bitmap means all available; None is unknown.
-/// Length is max(mic.len(), tap.len()); missing expected samples remain unknown, never padded.
+// Expected samples that are missing stay unknown and are never padded.
 pub struct ActivityBlock<'a> {
     pub epoch: CaptureEpoch,
     pub retained_start: u64,
@@ -401,8 +390,7 @@ struct RunPublication {
     counter_saturated: bool,
 }
 
-/// Fixed-memory tracker. The QualityRecord is borrowed on each call, never duplicated here.
-/// Keep the same carried record across pushes: the tracker remembers which open run was published.
+// Keep one record across pushes: the tracker remembers which open run it published there.
 #[derive(Clone, Debug)]
 pub struct ChannelActivity {
     scope: ActivityScope,
@@ -428,8 +416,7 @@ impl ChannelActivity {
         self.tracker.last_levels
     }
 
-    /// Observes without modifying samples. Invalid quality is rejected before admitting input.
-    /// Observation errors retain already observed facts and closed/provisional suspected spans.
+    // Rejects an invalid record before admitting any input.
     pub fn push(
         &mut self,
         block: ActivityBlock<'_>,
@@ -496,8 +483,7 @@ impl ChannelActivity {
         }
     }
 
-    /// The endpoint must come from the independently checked complete input extent, not the last
-    /// observed block. None records an aborted/missing verdict. Repeated finish is idempotent.
+    // The end must come from the checked input extent, not from the last block seen.
     pub fn finish(
         &mut self,
         authoritative_end: Option<u64>,
@@ -543,9 +529,7 @@ impl ChannelActivity {
     }
 }
 
-/// Publish the open interval as soon as it is suspected, then extend it by coalescing. A rejected
-/// run counts once, including every later snapshot/extension and its eventual closure. Exact
-/// observed epoch binding is required; missing/capped/conflicting mappings retain only the fact.
+// A rejected run counts once, however often it is extended or closed afterwards.
 fn publish_run(
     record: &mut QualityRecord,
     scope: ActivityScope,
@@ -756,7 +740,6 @@ mod tests {
                 &[0.0; 5],
                 Some(&[]),
             );
-            // The cap rejection already exists at the threshold; extension/closure cannot recount.
             let omissions = run.saturating_sub(MAX_QUALITY_SPANS as u64 - 1);
             assert_eq!(record.overflow.omitted_spans[2], omissions);
             for offset in 5..11 {
@@ -1426,7 +1409,6 @@ mod tests {
         let (mut record, mut tracker) = record_tracker(ActivityScope::Live, 4);
         record.overflow.omitted_spans[2] = u64::MAX;
         record.overflow.outstanding_omitted_spans[2] = u64::MAX;
-        // Deliberate absent mapping retains only the qualitative evidence and one omission.
         record.epochs.clear();
         record_feed(
             &mut tracker,
@@ -1447,7 +1429,6 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
         decoded.merge_snapshot(&record).unwrap();
         assert_eq!(decoded, record);
-        // Existing source/processing uncertainty is never cleared by the diagnostic path.
         decoded.overflow.counter_saturated = true;
         let mut retry =
             ChannelActivity::new(ActivityScope::Live, ActivityInput::new([1; 32], 4).unwrap())
@@ -1488,7 +1469,6 @@ mod tests {
                 3 => evidence.input = None,
                 _ => evidence.complete.as_mut().unwrap().all_zero = false,
             }
-            // Replace this test's scope using serde, then exercise actual record validation.
             let mut wire = serde_json::to_value(&valid).unwrap();
             wire["activity"]["live"] = serde_json::to_value(evidence).unwrap();
             let error = serde_json::from_value::<QualityRecord>(wire).unwrap_err();

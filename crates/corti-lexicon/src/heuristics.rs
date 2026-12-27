@@ -1,5 +1,3 @@
-//! What a transcript review flags: cheap, deterministic, no model.
-
 use std::collections::{BTreeMap, HashSet};
 
 use corti_core::TranscriptSegment;
@@ -7,31 +5,22 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::compiled::CompiledLexicon;
 
-/// Upper bound on suspects one review reports, so a long call stays reviewable.
 pub const MAX_SUSPECTS: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SuspectKind {
-    /// An unknown token within an edit or two of a known term (word bank or a lexicon `to`).
     NearMiss { term: String },
-    /// Two unknown capitalised spellings within one edit of each other in the same note.
     SpellingVariant { other: String },
-    /// A capitalised word that is not at a sentence start and not known, seen more than once.
     UnknownCapitalized,
-    /// Filler noise still present (the filler pass was off or predates the note).
     FillerResidue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Suspect {
-    /// Index into the reviewed segments where the token was first seen.
     pub segment_index: usize,
-    /// The token as it appears in the transcript.
     pub token: String,
     pub kind: SuspectKind,
-    /// How many times the token appears across the note.
     pub occurrences: usize,
-    /// The first segment's text, for the prompt.
     pub context: String,
 }
 
@@ -108,7 +97,6 @@ const COMMON_CAPITALISED: &[&str] = &[
     "uh",
 ];
 
-/// Optimal string alignment distance (Damerau–Levenshtein with adjacent transpositions).
 pub fn damerau_levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -141,7 +129,6 @@ pub fn damerau_levenshtein(a: &str, b: &str) -> usize {
     d[n][m]
 }
 
-/// Lowercase letters/digits plus internal `-`/`'`; empty when the token has no letters.
 pub fn normalize_word(raw: &str) -> String {
     let kept: String = raw
         .chars()
@@ -164,9 +151,6 @@ struct Seen {
     context: String,
 }
 
-/// Flag what is worth the owner's attention in `segments`. `known_terms` are the word bank entries;
-/// the lexicon's own targets are known too, and anything the lexicon already corrects is skipped
-/// (it is not a suspect, it is a fix).
 pub fn find_suspects(
     segments: &[TranscriptSegment],
     known_terms: &[String],
@@ -220,12 +204,10 @@ pub fn find_suspects(
             }
             sentence_start = false;
         }
-        // A segment ends a sentence for the next segment's purposes; inside a segment the decoder's
-        // own terminal punctuation marks the boundary.
         let _ = sentence_start;
     }
-    // Re-walk to honour in-segment sentence boundaries for the capitalisation signal: `unicode_words`
-    // strips punctuation, so use raw whitespace tokens for that one bit.
+    // `unicode_words` strips punctuation, so sentence starts have to come from raw whitespace
+    // tokens.
     for entry in seen.values_mut() {
         entry.capitalised_mid_sentence = 0;
     }

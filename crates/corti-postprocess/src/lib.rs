@@ -1,8 +1,3 @@
-//! Runtime-free domain contracts for hosted transcript post-processing.
-//!
-//! This crate deliberately contains no network client, async runtime, platform binding, database, or
-//! filesystem access. Provider implementations live at the edge and consume these typed, fenced contracts.
-
 #![forbid(unsafe_code)]
 
 mod cache_key;

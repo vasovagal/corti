@@ -1,17 +1,3 @@
-//! Portable synthetic throughput receipt for the frozen capture-rate normalizer.
-//!
-//! Run `cargo run -p corti-core --release --example capture_rate_bench -- --quick` (the default),
-//! or use `--full` for nine repeats. JSONL goes to stdout. There is no timing threshold and this
-//! does not measure the HAL, writer, AEC, disk, or a loaded real-time capture graph. The checksum
-//! sink has a cost, especially on the identity path. This is not a speech/ASR quality benchmark.
-//!
-//! `fresh_constructor` includes construction; `warm_primed` feeds a 100 ms prefix outside timing
-//! through the same instance. Both include finish and drop. Code paths are primed before measurement;
-//! neither label claims cold process/cache behavior. Warm timing includes emitting any pending prefix
-//! frames, counted explicitly below. Each pattern receives the same authored synthetic corpus.
-//! Rotating/reversing run order reduces systematic order bias; it does not isolate a shared machine.
-//! Process memory, when desired, is measured externally, e.g. `/usr/bin/time -l` on macOS.
-
 use std::convert::Infallible;
 use std::hint::black_box;
 use std::time::Instant;

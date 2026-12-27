@@ -1,7 +1,4 @@
-//! Bounded, content-free accounting shared by capture and transcription.
-//!
-//! Frames are source coordinates within an epoch, not positions in the retained WAV. Mutation and
-//! snapshot merging belong off the audio callback; these vectors are not a HAL event queue.
+// Frames are positions in the source epoch, not in the retained WAV.
 
 use std::fmt;
 use std::num::TryFromIntError;
@@ -61,7 +58,6 @@ impl CaptureEpoch {
         Ok(())
     }
 
-    /// Recording-relative source time, preserving an unknown timestamp as `None`.
     pub fn source_time_ns(&self, frame: u64) -> Result<Option<u64>, QualityError> {
         self.validate()?;
         let delta = frame
@@ -77,8 +73,7 @@ impl CaptureEpoch {
             .transpose()
     }
 
-    /// Map a source boundary to the fixed-rate WAV. Computing from the epoch base avoids cumulative
-    /// rounding error; a streaming converter must likewise carry its fractional remainder.
+    // Computed from the epoch base, so rounding errors never accumulate.
     pub fn retained_frame(&self, frame: u64) -> Result<u64, QualityError> {
         self.validate()?;
         let delta = frame
@@ -127,7 +122,6 @@ pub enum QualityClass {
 }
 
 impl QualityClass {
-    /// Stable index in both overflow arrays: source, processing, degraded.
     pub const fn index(self) -> usize {
         match self {
             Self::SourceLoss => 0,
@@ -258,8 +252,8 @@ fn saturating_count(value: &mut u64, count: u64, saturated: &mut bool) {
     }
 }
 
-/// The single persisted quality model. Missing optional carrier fields should remain `None`, or use
-/// this type's legacy-unknown default; they must never be replaced with [`Self::observed`].
+// A missing carrier stays `None` or legacy-unknown; never substitute `observed`, which would claim
+// clean coverage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualityRecord {
     pub schema_version: u32,
@@ -291,14 +285,12 @@ pub enum SourceCompleteness {
     Unknown,
 }
 
-/// Only `SameBackendWholeFileSuccess` authorizes recovery. The caller verifies backend identity,
-/// complete WAV coverage and decoder success before selecting that variant; this is not egress
-/// authorization. A successful decode of a single region is `Partial`.
+// Only `SameBackendWholeFileSuccess` authorizes recovery, and the caller must first verify the
+// backend, full coverage and decoder success.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchRecoveryOutcome {
     SameBackendWholeFileSuccess,
-    /// User explicitly selected local whole-file recovery and that local decode succeeded. This
-    /// authorizes processing recovery without asserting any historical backend identity.
+    // The user chose this, so it recovers processing without claiming which backend ran before.
     ExplicitLocalWholeFileSuccess,
     Failed,
     Partial,
@@ -345,7 +337,7 @@ impl From<TryFromIntError> for QualityError {
 }
 
 impl QualityRecord {
-    /// Start an observed capture. Storage completion is a separate, durable-envelope decision.
+    // Says nothing about storage: only the durable envelope can certify that.
     pub fn observed() -> Self {
         Self {
             coverage: QualityCoverage::Observed,
@@ -401,16 +393,14 @@ impl QualityRecord {
             && let (Some(end), Some(next_start)) = (source_end_ns, next.source_start_ns)
             && end > next_start
         {
-            // Offsets store whole nanoseconds: a fractional frame boundary and its next epoch
-            // necessarily share the same rounded-down value. Do not compare retained endpoints:
-            // a large unfilled source gap deliberately compresses the WAV coordinate.
+            // Compare source times, not retained endpoints: a large unfilled gap deliberately
+            // compresses the WAV coordinate.
             return Err(QualityError::InvalidInterval);
         }
         Ok(())
     }
 
-    /// Append a new monotonically numbered epoch. `false` means the epoch was counted but omitted.
-    /// Producers must never reuse an ID, including IDs omitted after the cap.
+    // Never reuse an id, including one omitted after the cap.
     pub fn insert_epoch(&mut self, epoch: CaptureEpoch) -> Result<bool, QualityError> {
         self.validate()?;
         epoch.validate()?;
@@ -447,8 +437,6 @@ impl QualityRecord {
         Ok(true)
     }
 
-    /// Add a positioned fact. Matching adjacent/overlapping intervals coalesce before the cap.
-    /// `false` means its class and resolution were retained in the overflow summary instead.
     pub fn insert_span(&mut self, span: QualitySpan) -> Result<bool, QualityError> {
         if !self.try_insert_span(span)? {
             if span.cause == QualityCause::FarReferenceSilent {
@@ -462,8 +450,6 @@ impl QualityRecord {
         Ok(true)
     }
 
-    /// The same bounded insertion/coalescing used by insert_span. The activity tracker owns its
-    /// per-traversal lower bound and accounts a rejected run once through observe_activity_omissions.
     pub(crate) fn try_insert_span(&mut self, span: QualitySpan) -> Result<bool, QualityError> {
         self.validate()?;
         self.validate_span(&span)?;
@@ -476,8 +462,7 @@ impl QualityRecord {
         Ok(true)
     }
 
-    /// Account for facts whose epoch/interval could not be retained. Never invent an interval for
-    /// these counts. Callers must display the overflow summary alongside retained markers.
+    // Never invent an interval for these; show the overflow summary beside the retained markers.
     pub fn record_omitted_spans(
         &mut self,
         class: QualityClass,
@@ -490,9 +475,7 @@ impl QualityRecord {
         Ok(())
     }
 
-    /// Activity counter saturation is diagnostic; it cannot revoke capture completeness. Keep
-    /// the existing degraded overflow lower bound and record its saturation in the fixed activity
-    /// summary, independently of source/processing accounting saturation.
+    // A saturated activity counter is a diagnostic and must not revoke capture completeness.
     pub(crate) fn record_omitted_activity_run(&mut self) -> Result<(), QualityError> {
         self.validate()?;
         self.overflow.omit_span(
@@ -504,9 +487,8 @@ impl QualityRecord {
         Ok(())
     }
 
-    /// Only a newly raised per-scope lower bound advances the shared degraded total. A fresh retry
-    /// starts its local count at zero, so carrying already settled quality cannot recount old runs.
-    /// Incompatible input bindings remain explicit conflicts; their counts are conservative maxima.
+    // Only a newly raised lower bound counts, so carrying settled quality into a retry can't
+    // recount old runs.
     pub(crate) fn observe_activity_omissions(
         &mut self,
         scope: crate::ActivityScope,
@@ -534,10 +516,8 @@ impl QualityRecord {
         Ok(())
     }
 
-    /// Merge supplementary activity against this record's epoch authority. Activity cannot supply
-    /// capture coverage or epochs: a conflicting/missing mapping keeps its summary and counts the
-    /// unpositioned diagnostic through the existing per-scope lower bound. Repeated snapshots are
-    /// idempotent, including when the authoritative record has reached either capacity limit.
+    // Activity can't supply epochs or capture coverage; a mapping that conflicts or is missing
+    // keeps only its summary.
     pub fn merge_activity_snapshot(&mut self, snapshot: &Self) -> Result<(), QualityError> {
         self.validate()?;
         snapshot.validate()?;
@@ -568,7 +548,7 @@ impl QualityRecord {
                     QualityStage::Capture => 0,
                     QualityStage::Batch => 1,
                     QualityStage::Live => 2,
-                }] += 1; // At most MAX_QUALITY_SPANS.
+                }] += 1;
             }
         }
         for (scope, count) in [
@@ -596,7 +576,7 @@ impl QualityRecord {
         self.merge_snapshot(&activity)
     }
 
-    /// Accounting loss makes completeness unknown even when no positioned loss survived.
+    // Lost accounting makes completeness unknown even when no positioned loss survived.
     pub fn record_omitted_epochs(&mut self, count: u64) {
         saturating_count(
             &mut self.overflow.omitted_epochs,
@@ -605,16 +585,11 @@ impl QualityRecord {
         );
     }
 
-    /// Union snapshots of the same recording without treating a recovered copy as permission to
-    /// resolve an outstanding copy. Conflicting epoch mappings return an error without mutation.
-    ///
-    /// Overflow counts merge by maximum: they are conservative lower bounds if independently
-    /// capped histories diverged, not exact totals across independent streams. Append fresh stage
-    /// events to the carried record instead of constructing independent capped ledgers.
+    // Overflow counts merge by maximum, because independently capped histories give lower bounds
+    // and not totals.
     pub fn merge_snapshot(&mut self, other: &Self) -> Result<(), QualityError> {
         self.validate()?;
         other.validate()?;
-        // Temporary unions are bounded by twice the persisted caps (128 epochs, 512 spans).
         let mut epochs = self.epochs.clone();
         for epoch in &other.epochs {
             if let Some(previous) = epochs.iter().find(|previous| previous.id == epoch.id) {
@@ -660,7 +635,7 @@ impl QualityRecord {
                         QualityStage::Capture => 0,
                         QualityStage::Batch => 1,
                         QualityStage::Live => 2,
-                    }] += 1; // At most twice MAX_QUALITY_SPANS in this temporary union.
+                    }] += 1;
                 }
             }
         }
@@ -685,8 +660,8 @@ impl QualityRecord {
         }
         merged.overflow.merge_lower_bounds(&self.overflow);
         merged.overflow.merge_lower_bounds(&other.overflow);
-        // Stage observations are distinct even when their snapshots were made independently.
-        // Generic degraded history remains max-merged; adding it would recount shared histories.
+        // Stage observations are distinct, but generic degraded history merges by maximum, because
+        // adding it would recount shared history.
         let (activity_omissions, activity_saturated) = activity_omission_sum(&merged.activity);
         merged.overflow.omitted_spans[2] = merged.overflow.omitted_spans[2].max(activity_omissions);
         merged.overflow.outstanding_omitted_spans[2] = merged.overflow.omitted_spans[2];
@@ -696,8 +671,7 @@ impl QualityRecord {
         Ok(())
     }
 
-    /// Resolve only processing loss after verified complete recovery. Source loss, degraded facts,
-    /// unknown coverage, epoch omissions and saturation survive every successful retry/redo.
+    // Source loss, unknown coverage and saturation survive every successful retry.
     pub fn resolve_processing_after_batch(
         &mut self,
         outcome: BatchRecoveryOutcome,
@@ -723,7 +697,6 @@ impl QualityRecord {
         Ok(true)
     }
 
-    /// Completeness of captured source audio, independent of decoding success.
     pub fn source_completeness(&self) -> SourceCompleteness {
         if self.has_outstanding(QualityClass::SourceLoss) {
             return SourceCompleteness::Incomplete;
@@ -743,7 +716,7 @@ impl QualityRecord {
         }
     }
 
-    /// Combined source/processing status. Degraded-only facts never make it incomplete.
+    // Degraded-only facts never make it incomplete.
     pub fn completeness(&self) -> SourceCompleteness {
         if self.has_outstanding(QualityClass::SourceLoss)
             || self.has_outstanding(QualityClass::ProcessingLoss)
@@ -754,18 +727,14 @@ impl QualityRecord {
         }
     }
 
-    /// Only outstanding processing loss calls for whole-file recovery. Unknown/source-only records
-    /// cannot be certified complete, but decoding cannot repair their missing capture history.
+    // Decoding again can't repair missing capture history, so only outstanding processing loss asks
+    // for a batch.
     pub fn requires_batch_recovery(&self) -> bool {
         self.has_outstanding(QualityClass::ProcessingLoss)
     }
 
-    /// Project known source loss onto retained WAV frames for post-filter availability masking.
-    /// The temporary list has at most one entry per retained span (256). Every interval is clipped
-    /// to its epoch's retained boundary: a compressed-away discontinuity must not mask the first
-    /// retained audio of the following epoch. Omitted source losses or saturated accounting make
-    /// exact masking unavailable: callers must preserve the raw PCM instead of filtering a subset.
-    /// Legacy coverage alone retains historical behavior without certifying source completeness.
+    // When accounting was capped, masking a subset would be wrong, so callers must keep the raw PCM
+    // instead.
     pub fn retained_source_loss_intervals(
         &self,
         total_retained_frames: u64,
@@ -792,8 +761,8 @@ impl QualityRecord {
                 && self.overflow.omitted_epochs != 0
                 && epoch.retained_frame(span.start_frame)? < total_retained_frames
             {
-                // The writer may have retained later PCM after the epoch cap. Without its next retained
-                // boundary, a source gap in this last known epoch could cover compressed-away time.
+                // The writer may have kept later PCM after the cap, so a gap in the last known
+                // epoch has no known end.
                 return Err(QualityError::UnknownEpoch);
             }
             let limit = self
@@ -815,8 +784,7 @@ impl QualityRecord {
     }
 
     fn has_outstanding(&self, class: QualityClass) -> bool {
-        // A public-field mutation must not hide a known source fact behind an invalid recovered
-        // status. Validation rejects that record too, but completeness still reports the loss.
+        // The fields are public, so a known loss must still show behind an invalid resolved status.
         if class == QualityClass::SourceLoss {
             return self.overflow.omitted_spans[class.index()] != 0
                 || self.overflow.outstanding_omitted_spans[class.index()] != 0
@@ -891,7 +859,7 @@ fn validate_epochs(epochs: &[CaptureEpoch]) -> Result<(), QualityError> {
 }
 
 fn coalesce(spans: &mut Vec<QualitySpan>, mut span: QualitySpan) -> QualitySpan {
-    // Restart after widening: the new interval can bridge an earlier non-overlapping candidate.
+    // Start over after widening, because the new interval can bridge an earlier candidate.
     let mut index = 0;
     while index < spans.len() {
         let previous = &spans[index];
@@ -938,8 +906,6 @@ impl<'de> Deserialize<'de> for QualityRecord {
             #[serde(default)]
             activity: QualityActivity,
         }
-        // Derived enum/type errors can include arbitrary payload values. The record crosses durable
-        // carriers whose callers report errors, so its boundary must retain only a static category.
         #[expect(
             clippy::map_err_ignore,
             reason = "the serde message can quote payload values"
@@ -1076,7 +1042,6 @@ mod tests {
 
     #[test]
     fn activity_schema_one_wire_round_trip_preserves_summary_only_observations() {
-        // Uses only the pre-existing record API so this same assertion exercises the old reader.
         let mut value = serde_json::to_value(observed()).unwrap();
         value["activity"] = json!({"live": {
             "input": {"identity": ([1; 32]), "retained_rate_hz": 48_000},
@@ -1567,7 +1532,6 @@ mod tests {
             record.retained_source_loss_intervals(30),
             Err(QualityError::UnknownEpoch)
         );
-        // A prefix ending before that unavailable interval requires no speculative masking.
         assert!(
             record
                 .retained_source_loss_intervals(20)

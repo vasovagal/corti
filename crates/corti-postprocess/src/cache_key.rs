@@ -13,7 +13,7 @@ use crate::{
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// A 256-bit key used only as HMAC input. It cannot be cloned, displayed, serialized, or read back.
+// Must never be cloned, displayed, serialized or read back.
 pub struct DigestKey([u8; 32]);
 
 impl DigestKey {
@@ -21,14 +21,13 @@ impl DigestKey {
         Self(bytes)
     }
 
-    /// Derive a persistable opaque identity for canonical content. Callers choose a versioned domain and
-    /// never receive either the HMAC key or intermediate canonical bytes.
+    // Callers never see the key or the canonical bytes.
     pub fn fingerprint(&self, domain: &[u8], canonical_content: &[u8]) -> KeyedFingerprint {
         KeyedFingerprint::derive(self, domain, canonical_content)
     }
 
     pub(crate) fn hmac(&self, domain: &[u8]) -> HmacSha256 {
-        // HMAC zero-pads a short key to its block, so the padded block is the same key.
+        // HMAC pads a short key with zeros to its block, so the padded block is the same key.
         let mut block = Zeroizing::new([0_u8; 64]);
         block[..self.0.len()].copy_from_slice(&self.0);
         let mut mac = HmacSha256::new((&*block).into());
@@ -49,7 +48,6 @@ impl Drop for DigestKey {
     }
 }
 
-/// Keyed exact request identity. The digest is opaque and contains no readable prompt material.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RequestKey([u8; 32]);
 
@@ -73,8 +71,8 @@ impl RequestKey {
         Some(Self(decoded.try_into().ok()?))
     }
 
-    /// Bind the semantic request to the credential lease that was actually resolved before exact lookup.
-    /// The identity is already opaque; a second keyed domain keeps it non-reversible in durable cache keys.
+    // A second keyed domain keeps the credential's identity from being recovered out of a stored
+    // cache key.
     pub fn bind_credential(self, key: &DigestKey, credential_identity: &[u8; 32]) -> Self {
         let mut encoder = CanonicalCborHmac::new(key, b"corti-postprocess-credential-bound-v1\0");
         encoder.map(2);
@@ -92,7 +90,6 @@ impl fmt::Debug for RequestKey {
     }
 }
 
-/// Opaque provider stable-prefix key, encoded for provider APIs as base64url without padding.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ProviderCacheKey(String);
 
@@ -125,7 +122,6 @@ impl fmt::Debug for ProviderCacheKey {
     }
 }
 
-/// HMAC-derived fingerprint safe to place in content-free provenance or telemetry.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct KeyedFingerprint(String);
 
@@ -147,10 +143,7 @@ impl fmt::Debug for KeyedFingerprint {
     }
 }
 
-/// All semantic inputs to one exact local result identity.
-///
-/// The type intentionally has no `Debug` or serialization implementation. Canonical bytes are streamed
-/// directly into HMAC state and are never returned to callers.
+// No `Debug` and no serialization on purpose; the canonical bytes go straight into the HMAC.
 #[derive(Clone, Copy)]
 pub struct RequestKeyMaterial<'a> {
     pub provider: &'a ProviderId,
@@ -167,21 +160,20 @@ pub struct RequestKeyMaterial<'a> {
     pub billing_basis: BillingBasis,
     pub cache_policy: CachePolicy,
     pub word_bank_canonical_digest: &'a str,
-    /// The learned lexicon's content digest: its corrections are in the prompt prefix and its rules
-    /// rewrote the rows, so a different lexicon is a different request.
+    // The lexicon shapes both the prompt and the rows, so a different one is a different request.
     pub lexicon_canonical_digest: &'a str,
     pub effective_steering: &'a str,
     pub targets: &'a [TranscriptRow],
     pub context: &'a [TranscriptRow],
-    /// Whether semantic context was omitted to fit the request budget. Two identical visible row slices can
-    /// carry different grounding semantics, so this bit is part of exact local identity.
+    // The same visible rows mean something different when context was left out, so this is part of
+    // the identity.
     pub context_truncated: bool,
     pub question: Option<&'a str>,
 }
 
 impl RequestKeyMaterial<'_> {
     fn encode(self, encoder: &mut CanonicalCborHmac) {
-        // Schema-defined map order is part of key-v2. Values use shortest-form CBOR integers and NFC text.
+        // The map order is part of the key version, so changing it invalidates every stored key.
         encoder.map(20);
         encoder.key("provider_id");
         encoder.text(self.provider.as_str());
@@ -227,8 +219,7 @@ impl RequestKeyMaterial<'_> {
     }
 }
 
-/// Stable provider-prefix semantics. It deliberately cannot represent session, call, transcript, question,
-/// or steering identity.
+// Must not contain anything about the session, call, transcript, question or steering.
 #[derive(Clone, Copy)]
 pub struct ProviderCacheKeyMaterial<'a> {
     pub provider: &'a ProviderId,
@@ -243,7 +234,7 @@ pub struct ProviderCacheKeyMaterial<'a> {
     pub prompt_task: PromptTask,
     pub provider_cache_mode: crate::ProviderCacheMode,
     pub word_bank_canonical_digest: &'a str,
-    /// The lexicon's corrections are part of the stable prefix, so its digest is part of its identity.
+    // The corrections are part of the stable prefix.
     pub lexicon_canonical_digest: &'a str,
 }
 
@@ -279,8 +270,7 @@ impl ProviderCacheKeyMaterial<'_> {
     }
 }
 
-/// Minimal canonical CBOR encoder that streams directly into HMAC state. Only the definite-length types
-/// needed by key-v1 are implemented; callers cannot obtain the sensitive canonical plaintext bytes.
+// Never returns the canonical bytes, which hold sensitive text.
 struct CanonicalCborHmac {
     mac: HmacSha256,
 }
@@ -343,15 +333,16 @@ impl CanonicalCborHmac {
     }
 
     fn text(&mut self, text: &str) {
-        // NFC makes canonically equivalent Unicode requests exact-cache equivalent. Other whitespace and
-        // punctuation remain byte-significant because they can change model behavior.
+        // Only Unicode equivalents are folded; whitespace and punctuation can change what a model
+        // does.
         let canonical: String = text.nfc().collect();
         self.raw_text(&canonical);
     }
 
     fn optional_text(&mut self, text: Option<&str>) {
         match text {
-            None => self.mac.update(&[0xf6]), // CBOR null
+            // CBOR null.
+            None => self.mac.update(&[0xf6]),
             Some(text) => self.text(text),
         }
     }

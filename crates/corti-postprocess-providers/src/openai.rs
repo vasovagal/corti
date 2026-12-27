@@ -141,7 +141,6 @@ impl OpenAiResponsesAdapter {
                     streaming: true,
                     structured_output: true,
                     explicit_prefix_cache: true,
-                    // The adapter always requests explicit-only mode, even when no breakpoint is enabled.
                     implicit_cache_may_apply: false,
                 },
                 billing_basis: BillingBasis::MeteredEstimate,
@@ -284,8 +283,8 @@ impl OpenAiResponsesAdapter {
                 }
             }
             if let Some(code) = buffered_boundary {
-                // Do not read another network chunk after cancellation. Terminal usage already buffered in
-                // this chunk is reconciled above without emitting any late text.
+                // Usage already in this chunk was counted above; read no further chunk after a
+                // cancel.
                 exchange.response.body_mut().cancel();
                 return Err(ExecFailure {
                     code,
@@ -375,8 +374,8 @@ impl ProviderAdapter for OpenAiResponsesAdapter {
                 Ok(terminal)
             }
             Err(failure) => {
-                // One terminal edge owns rejection for both HTTP and in-stream authentication failures.
-                // This also avoids double-marking a 401 handled earlier in the exchange.
+                // The only place that records a rejected credential, so a 401 handled earlier isn't
+                // recorded twice.
                 if failure.code == ErrorCode::AuthRejected {
                     self.credentials.mark_rejected();
                 }
@@ -477,15 +476,14 @@ fn openai_request_body(
         body["prompt_cache_key"] = Value::String(cache_key.as_str().to_owned());
     }
     if wants_low_reasoning_effort(request.model.as_str()) {
-        // Reasoning models think before the first output token by default; Corti's rewrite is
-        // latency-bound and structured, so ask for the lowest effort the family accepts.
+        // Reasoning models think before their first token by default, which the live rewrite can't
+        // wait for.
         body["reasoning"] = json!({"effort": "low"});
     }
     json_bytes(&body)
 }
 
-/// Reasoning-capable OpenAI families: `gpt-5*` and the `o<digit>` series. Older families reject the
-/// `reasoning` object, so it is only sent where the id class is known to accept it.
+// Older families refuse the `reasoning` object.
 fn wants_low_reasoning_effort(model_id: &str) -> bool {
     model_id.starts_with("gpt-5")
         || (model_id.len() >= 2
@@ -609,8 +607,7 @@ impl OpenAiStreamState {
                     dispatched: true,
                 });
             }
-            // The Responses API is explicitly extensible. Unknown semantic events are ignored; known text
-            // and terminal events above remain strict.
+            // The API may add events; text and terminal events stay strict above.
             _ => {}
         }
         Ok(())
