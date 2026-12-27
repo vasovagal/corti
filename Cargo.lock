@@ -1421,7 +1421,7 @@ dependencies = [
  "tauri-plugin-macos-permissions",
  "thiserror 2.0.24",
  "tokio",
- "toml 0.8.2",
+ "toml 1.1.2+spec-1.1.0",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
