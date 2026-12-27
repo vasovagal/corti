@@ -1,4 +1,3 @@
-//! Integration probes call the real protected cleanup pipeline, not a model of its edits.
 use super::*;
 use crate::segment::{self, CleanupConfig, CleanupDecisions, SpanEvidence, TextRule};
 use std::cell::Cell;
@@ -494,7 +493,7 @@ fn actual_carry_uses_caller_links_or_explicit_unattributed_snapshot() {
 
 #[test]
 fn production_preflight_rejects_small_wire_large_owner_expansion_before_decode() {
-    // The serde default Vec path would allocate thousands of large Group owners from tiny objects.
+    // Parsing straight into a `Vec` would allocate thousands of large groups from tiny objects.
     let bytes = format!(
         "{{\"groups\":[{}]}}",
         std::iter::repeat_n("{}", 2048)
@@ -510,11 +509,10 @@ fn production_preflight_rejects_small_wire_large_owner_expansion_before_decode()
         Ledger::read_json_with_limits(bytes.as_bytes(), DEFAULT_CAP, QUALITY_OWNED_RESERVE + 1024),
         Err(Error::Capacity)
     ));
-    // A tiny-input nesting attack never reaches typed ownership and has no content-bearing error.
     let nested = format!("{}null{}", "{\"unknown\":".repeat(130), "}".repeat(130));
     assert_eq!(
         preflight::check(nested.as_bytes(), DEFAULT_OWNED_CAP),
-        Err(Error::InvalidDocument)
+        Err(Error::Json(serde_json::error::Category::Syntax))
     );
 }
 
@@ -685,7 +683,6 @@ fn actual_early_rows_assemble_for_cleanup_without_reminting_asr_or_copying_text(
         .early_echo(info(), &source, &origins, decisions)
         .unwrap();
     let parent = early.final_stage.unwrap();
-    // Released in an explicitly different order; equal strings/times must not collapse identities.
     let links = [
         ParentRow {
             parent,
@@ -767,7 +764,6 @@ fn actual_assembly_missing_or_omitted_parents_never_change_cleanup_output() {
     assert!(matches!(recorded.evidence, Err(Error::Unavailable)));
     assert_eq!(recorded.segments[0].text, "Genuine output.");
     assert!(ledger.groups().is_empty());
-    // Once the evidence cap seals the suffix, later assembly cannot resurrect omitted owners.
     let mut ledger = Ledger::new(QUALITY_RESERVE + METADATA_RESERVE).unwrap();
     let early = ledger
         .early_echo(

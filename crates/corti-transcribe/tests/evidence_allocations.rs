@@ -1,5 +1,4 @@
-//! One integration test process measures actual allocator-facing bytes for identical synthetic rows.
-//! This is not RSS: allocator bookkeeping and pages retained by the allocator are excluded.
+// Counts bytes asked of the allocator, not the process's memory.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -15,10 +14,15 @@ fn acquired(bytes: usize) {
     let current = CURRENT.fetch_add(bytes, Ordering::Relaxed) + bytes;
     PEAK.fetch_max(current, Ordering::Relaxed);
 }
+#[expect(
+    unsafe_code,
+    reason = "a global allocator is the only way to count allocator-facing bytes"
+)]
 // SAFETY: every allocation is delegated unchanged to System; counters neither allocate nor touch
 // the returned storage. dealloc/realloc receive the original caller's pointer and layout.
 unsafe impl GlobalAlloc for CountAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller upholds GlobalAlloc's contract, and System receives it unchanged.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             acquired(layout.size());
@@ -26,6 +30,7 @@ unsafe impl GlobalAlloc for CountAlloc {
         pointer
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller upholds GlobalAlloc's contract, and System receives it unchanged.
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             acquired(layout.size());
@@ -34,9 +39,11 @@ unsafe impl GlobalAlloc for CountAlloc {
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: the caller upholds GlobalAlloc's contract, and System receives it unchanged.
         unsafe { System.dealloc(pointer, layout) };
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: the caller upholds GlobalAlloc's contract, and System receives it unchanged.
         let replacement = unsafe { System.realloc(pointer, layout, size) };
         if !replacement.is_null() {
             CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
@@ -176,8 +183,6 @@ fn actual_owned_and_temporary_allocations_stay_within_documented_envelopes() {
             }
             let owned = ledger.owned_bytes();
             assert!(owned <= DEFAULT_OWNED_CAP);
-            // The adapter's new captured owners, moved legacy decisions and stage/trace scratch are
-            // bounded separately from the pre-existing caller pipeline's input/output allocations.
             assert!(cleanup_peak < 4 * DEFAULT_OWNED_CAP);
             let ((), write_peak, write_us) =
                 measure(|| ledger.write_json(std::io::sink()).unwrap());

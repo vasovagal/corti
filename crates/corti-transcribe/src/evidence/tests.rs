@@ -99,8 +99,6 @@ fn transform(
     pass: CleanupStage,
     mut edits: Vec<TextEdit>,
 ) -> Group {
-    // Generic capacity/link fixtures author a whole-string synthetic rule. Accuracy/position fixtures
-    // below supply their own precise edits from the explicitly named synthetic transformations.
     if edits.is_empty() && pass == CleanupStage::Lexicon {
         edits.push(TextEdit {
             before: ByteSpan {
@@ -744,7 +742,7 @@ fn processed_wav_cannot_claim_to_be_the_exact_live_aec_input() {
 fn unknown_identity_is_explicit_and_never_fabricated() {
     let mut group = base(1, "Synthetic unknown identity.");
     group.identity.model_hash = None;
-    // The existing provenance fingerprint uses 43 base64url bytes, not 64 hex characters.
+    // The provenance fingerprint is 43 base64url bytes, not 64 hex characters.
     group.identity.configuration_hash = Some("_".repeat(43));
     let mut ledger = Ledger::new(DEFAULT_CAP).unwrap();
     assert_eq!(ledger.append(group), Ok(Append::Retained));
@@ -807,7 +805,7 @@ fn codec_errors_are_category_only_and_do_not_expose_authored_sentinel() {
         Err(error) => error,
         Ok(_) => panic!("malformed fixture unexpectedly accepted"),
     };
-    assert_eq!(format!("{error:?}"), "InvalidDocument");
+    assert_eq!(format!("{error:?}"), "Json(Data)");
     assert!(!format!("{error:?}").contains(SENTINEL));
     let mut bad = base(1, SENTINEL);
     bad.identity.model_hash = Some(SENTINEL.into());
@@ -826,6 +824,6 @@ fn codec_errors_are_category_only_and_do_not_expose_authored_sentinel() {
     let mut ledger = Ledger::new(DEFAULT_CAP).unwrap();
     ledger.append(base(1, SENTINEL)).unwrap();
     let error = ledger.write_json(FailingWriter).unwrap_err();
-    assert_eq!(format!("{error:?}"), "Io");
+    assert_eq!(format!("{error:?}"), "Io(Other)");
     assert!(!format!("{error:?}").contains(SENTINEL));
 }

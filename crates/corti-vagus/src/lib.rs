@@ -1,50 +1,28 @@
-//! The one and only vagus touchpoint.
-//!
-//! corti never writes the iCloud vault or the vagus index directly (that would violate vagus's
-//! guardrails). Instead it shells out to the installed `vagus` CLI exactly like vagus's own Claude Code
-//! skills do:
-//!
-//! ```text
-//! VAGUS_ADD_NOTE_FRONTMATTER_JSON='<safe object>' \
-//!   vagus add-note "<title>" --source "<source>" --print-path  < body-on-stdin
-//! ```
-//!
-//! `--print-path` makes `vagus` skip the editor and print the created note path, which we capture. The
-//! child-only environment payload adds the versioned `corti` provenance object on current Vagus releases;
-//! an older Vagus ignores it and still files the note instead of rejecting an unknown flag.
-//!
-//! Discovery order: `$VAGUS_BIN` if set (an explicit override — never falls back), else `vagus` on
-//! `PATH`, else well-known install dirs (Homebrew, `~/.cargo/bin`). The fallback dirs exist because a
-//! Finder-launched .app inherits launchd's bare `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), so a
-//! brew-installed `vagus` is invisible via `PATH` and shell exports like `$VAGUS_BIN` never reach a
-//! GUI process at all.
+// Never write the vault or the vagus index directly: every note goes through the `vagus` CLI, which
+// owns both.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, bail};
 use corti_core::{DiarizedTranscript, RecordingMeta};
 
+mod error;
 pub mod note;
 pub mod provenance;
 
+pub use error::{NoteError, Result, VagusError};
 use provenance::TranscriptProvenance;
 
-/// Version-skew-safe metadata channel accepted by current `vagus add-note` (ADR 0014 / Vagus ADR 0027).
+// An older vagus ignores this variable, so filing still works without the provenance.
 const FRONTMATTER_ENV: &str = "VAGUS_ADD_NOTE_FRONTMATTER_JSON";
 
-/// A handle to the `vagus` binary.
 #[derive(Debug)]
 pub struct Vagus {
     bin: PathBuf,
 }
 
 impl Vagus {
-    /// Resolve the `vagus` binary: `$VAGUS_BIN` override, else `vagus` on `PATH`, else the well-known
-    /// install dirs returned by `default_candidates`.
-    ///
-    /// Verifies it is runnable now so callers fail fast with a clear message rather than at filing time.
     pub fn discover() -> Result<Self> {
         Self::discover_with(
             std::env::var_os("VAGUS_BIN").map(PathBuf::from),
@@ -52,25 +30,21 @@ impl Vagus {
         )
     }
 
-    /// The resolved binary path: absolute when found via the fallback dirs, the bare name when found on
-    /// `PATH` (`PATH` is fixed for the process lifetime, so [`Vagus::add_note`] resolves to the same
-    /// binary the probe verified).
+    // `PATH` is fixed for the process lifetime, so a bare name resolves to the binary the probe
+    // verified.
     pub fn bin(&self) -> &Path {
         &self.bin
     }
 
-    /// Inner resolution with everything injected, so tests never touch process env or the real `PATH`
-    /// (edition-2024 `std::env::set_var` is unsafe and races parallel tests).
+    // Everything is injected so tests never touch the process environment, which parallel tests
+    // would race.
     fn discover_with(env_bin: Option<PathBuf>, candidates: &[PathBuf]) -> Result<Self> {
-        // $VAGUS_BIN is an explicit user statement — never fall back from it. A wrong value erroring
-        // loudly beats silently filing through some other binary the user didn't choose.
+        // `$VAGUS_BIN` is the user's explicit choice, so a wrong value fails rather than filing
+        // through another binary.
         if let Some(bin) = env_bin {
             return match Self::try_candidate(bin.clone())? {
                 Some(v) => Ok(v),
-                None => bail!(
-                    "$VAGUS_BIN is set to `{}` but nothing runnable is there — fix or unset it.",
-                    bin.display()
-                ),
+                None => Err(VagusError::OverrideMissing(bin)),
             };
         }
         for cand in candidates {
@@ -78,37 +52,26 @@ impl Vagus {
                 return Ok(v);
             }
         }
-        bail!(
-            "`vagus` not found ({}). Install it (`brew install vagus`) or set $VAGUS_BIN — the app doesn't see your shell PATH.",
-            looked_in(candidates)
-        )
+        Err(VagusError::NotFound {
+            looked_in: looked_in(candidates),
+        })
     }
 
-    /// Probe one candidate by running `--version`.
-    ///
-    /// - `Ok(Some(_))` — runnable; the handle stores this exact path so filing later spawns the same
-    ///   binary the probe verified.
-    /// - `Ok(None)` — nothing there (ENOENT); the caller keeps looking. No `is_file()` pre-check:
-    ///   spawning a missing path returns ENOENT in microseconds, avoids a TOCTOU stat/spawn pair, and
-    ///   keeps one code path for bare names and absolute candidates.
-    /// - `Err` — a binary IS there but is broken (bad exit, not executable, …). Fatal on purpose:
-    ///   silently falling through to a *different* vagus could file notes into a different vault.
+    // A binary that exists but fails its probe is an error, because falling through could file
+    // notes into a different vault.
     fn try_candidate(bin: PathBuf) -> Result<Option<Self>> {
         match Command::new(&bin).arg("--version").output() {
             Ok(out) if out.status.success() => Ok(Some(Self { bin })),
-            Ok(out) => bail!(
-                "`{} --version` failed (exit {}): {}",
-                bin.display(),
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
+            Ok(out) => Err(VagusError::ProbeFailed {
+                bin,
+                status: out.status,
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("running `{}`", bin.display())),
+            Err(source) => Err(VagusError::Probe { bin, source }),
         }
     }
 
-    /// Create a note with `vagus add-note`, piping `body` on stdin and passing versioned Corti provenance
-    /// through the child-only compatibility environment. Returns the created note path.
     pub fn add_note(
         &self,
         title: &str,
@@ -116,10 +79,10 @@ impl Vagus {
         body: &str,
         provenance: &TranscriptProvenance,
     ) -> Result<PathBuf> {
-        // Serialize before spawning: malformed metadata can never create an unowned note side effect.
+        // Serialize before spawning, so malformed metadata can't leave an unowned note behind.
         let frontmatter = provenance
             .frontmatter_json()
-            .context("serializing transcript provenance")?;
+            .map_err(VagusError::Provenance)?;
         let mut child = Command::new(&self.bin)
             .args(["add-note", title, "--source", source, "--print-path"])
             .env(FRONTMATTER_ENV, frontmatter)
@@ -127,31 +90,32 @@ impl Vagus {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("spawning `{} add-note`", self.bin.display()))?;
+            .map_err(|source| VagusError::Spawn {
+                bin: self.bin.clone(),
+                source,
+            })?;
 
         child
             .stdin
             .take()
-            .context("vagus stdin unavailable")?
+            .ok_or(VagusError::StdinUnavailable)?
             .write_all(body.as_bytes())
-            .context("writing note body to vagus stdin")?;
+            .map_err(VagusError::WriteBody)?;
 
-        let out = child.wait_with_output().context("waiting for vagus")?;
+        let out = child.wait_with_output().map_err(VagusError::Wait)?;
         if !out.status.success() {
-            bail!(
-                "vagus add-note failed (exit {}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            return Err(VagusError::AddNoteFailed {
+                status: out.status,
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            });
         }
         let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if path.is_empty() {
-            bail!("vagus add-note printed no path");
+            return Err(VagusError::NoPathPrinted);
         }
         Ok(PathBuf::from(path))
     }
 
-    /// File a completed recording's transcript as a vagus note. Returns the created note path.
     pub fn file_recording(
         &self,
         meta: &RecordingMeta,
@@ -167,11 +131,8 @@ impl Vagus {
     }
 }
 
-/// Candidates tried in order when `$VAGUS_BIN` is unset. First the bare name (normal `PATH` lookup —
-/// covers shell launches and custom prefixes on `PATH`), then the standard install locations a
-/// Finder-launched .app can't see via launchd's bare `PATH`: Apple Silicon Homebrew, Intel Homebrew
-/// (the app ships aarch64-only, but an x86_64 brew prefix still holds a runnable vagus via Rosetta),
-/// and `cargo install`.
+// A Finder-launched app sees only launchd's bare `PATH`, so the usual install directories are
+// listed too.
 fn default_candidates() -> Vec<PathBuf> {
     let mut c = vec![
         PathBuf::from("vagus"),
@@ -184,9 +145,6 @@ fn default_candidates() -> Vec<PathBuf> {
     c
 }
 
-/// Render the search list for the not-found error — built from the live candidate list so the message
-/// can never drift from what was actually probed. Bare names read as "`x` on PATH", absolute paths
-/// verbatim.
 fn looked_in(candidates: &[PathBuf]) -> String {
     let parts: Vec<String> = candidates
         .iter()
@@ -201,11 +159,7 @@ fn looked_in(candidates: &[PathBuf]) -> String {
     format!("checked {}", parts.join(", "))
 }
 
-/// Compose the note body: the [`note::STATE_TRANSCRIBED`] state line (every recording note carries it —
-/// issue #87's contract for inbox agents, uniform across live- and batch-filed notes), a short
-/// auto-capture context line, then the diarized transcript. `pub` so the app can render the same body when
-/// it writes a note to an explicit path (the `corti --input --output` CLI) instead of filing through
-/// `vagus add-note`.
+// Inbox agents match on the state line, so every body starts with one.
 pub fn recording_body(meta: &RecordingMeta, transcript: &DiarizedTranscript) -> String {
     format!(
         "{}\n\n{}{}",
@@ -215,13 +169,10 @@ pub fn recording_body(meta: &RecordingMeta, transcript: &DiarizedTranscript) -> 
     )
 }
 
-/// The initial body of a live-filed note (issue #87): the `State: transcribing` line, then the shared
-/// preamble. Segment lines are appended as the call proceeds; [`note::flip_state`] finalizes the state line.
 pub fn live_initial_body(meta: &RecordingMeta) -> String {
     format!("{}\n\n{}", note::STATE_TRANSCRIBING, body_preamble(meta))
 }
 
-/// The context + heading every recording note shares between the state line and the transcript.
 fn body_preamble(meta: &RecordingMeta) -> String {
     format!(
         "> Auto-captured by corti from {}.\n\n## Transcript\n\n",
@@ -253,7 +204,7 @@ mod tests {
             text: "hello".into(),
         }]);
         let body = recording_body(&meta(), &t);
-        // The first body line is the (padded) final state line — issue #87's inbox-agent contract.
+        // Inbox agents match on the padded state line.
         assert!(body.starts_with("State: transcribed \n\n"), "got: {body}");
         assert!(body.contains("Auto-captured by corti from Zoom."));
         assert!(body.contains("## Transcript"));
@@ -265,7 +216,6 @@ mod tests {
         let live = live_initial_body(&meta());
         assert!(live.starts_with("State: transcribing\n\n"), "got: {live}");
         assert!(live.ends_with("> Auto-captured by corti from Zoom.\n\n## Transcript\n\n"));
-        // Same shape as the batch body: flipping the state line + appending segments converges.
         let batch = recording_body(&meta(), &DiarizedTranscript::default());
         assert_eq!(
             live.replace(note::STATE_TRANSCRIBING, note::STATE_TRANSCRIBED),
@@ -273,15 +223,13 @@ mod tests {
         );
     }
 
-    /// A unique temp dir per test, so parallel tests never share fake binaries.
     fn test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("corti-vagus-discover-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    /// Write an executable `#!/bin/sh` script that exits `code`, faking a vagus binary.
     fn fake_bin(dir: &Path, name: &str, exit_code: i32) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let p = dir.join(name);
@@ -362,8 +310,8 @@ mod tests {
         let dir = test_dir("skip-missing");
         let working = fake_bin(&dir, "vagus", 0);
         let candidates = vec![
-            PathBuf::from("corti-test-no-such-bin-xyz"), // bare name: PATH miss → continue
-            dir.join("absent"),                          // absolute miss → continue
+            PathBuf::from("corti-test-no-such-bin-xyz"),
+            dir.join("absent"),
             working.clone(),
         ];
         let v = Vagus::discover_with(None, &candidates).unwrap();
@@ -411,7 +359,6 @@ mod tests {
         assert_eq!(c[0], PathBuf::from("vagus"));
         assert!(c.contains(&PathBuf::from("/opt/homebrew/bin/vagus")));
         assert!(c.contains(&PathBuf::from("/usr/local/bin/vagus")));
-        // HOME is always set under `cargo test`.
         assert!(c.last().unwrap().ends_with(".cargo/bin/vagus"));
     }
 }

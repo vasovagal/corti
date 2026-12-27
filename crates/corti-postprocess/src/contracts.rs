@@ -17,7 +17,6 @@ use crate::{
     validation::{QuestionOutput, RewriteOutput},
 };
 
-/// The scheduling lane for a hosted operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Lane {
@@ -37,7 +36,7 @@ impl Lane {
     }
 }
 
-/// Product/release support status. This value is supplied by Rust, never inferred by a UI.
+// Decided here and never inferred by the interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SupportTier {
@@ -46,7 +45,6 @@ pub enum SupportTier {
     Blocked,
 }
 
-/// Truthful provider billing classification for one call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BillingBasis {
@@ -56,7 +54,6 @@ pub enum BillingBasis {
     Unknown,
 }
 
-/// Known provider/transport combinations and their non-negotiable support posture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KnownTransport {
@@ -91,7 +88,6 @@ impl KnownTransport {
         }
     }
 
-    /// Whether an adapter may exist in an ordinary production build.
     pub const fn production_adapter_allowed(self) -> bool {
         matches!(
             self,
@@ -113,8 +109,8 @@ impl KnownTransport {
             Self::BedrockRuntime => ("amazon", "bedrock_runtime"),
         };
         ProviderDescriptor {
-            provider: ProviderId::new(provider).expect("known provider id is valid"),
-            transport: TransportId::new(transport).expect("known transport id is valid"),
+            provider: ProviderId::known(provider),
+            transport: TransportId::known(transport),
             support_tier: self.support_tier(),
             billing_basis: self.billing_basis(),
             adapter_available: self.production_adapter_allowed(),
@@ -122,7 +118,6 @@ impl KnownTransport {
     }
 }
 
-/// Every revision that can make a provider result stale.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RequestFence {
     pub process_epoch: ProcessEpoch,
@@ -136,13 +131,12 @@ pub struct RequestFence {
 }
 
 impl RequestFence {
-    /// Results apply only under exact fence equality. There is deliberately no partial/"newer" match.
+    // Exact equality only: a newer fence never counts as a match.
     pub fn is_current(&self, current: &Self) -> bool {
         self == current
     }
 }
 
-/// Monotonic deadline in microseconds in the injected clock's epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct MonotonicDeadline(pub u64);
@@ -157,7 +151,6 @@ impl MonotonicDeadline {
     }
 }
 
-/// One immutable transcript row supplied as context or as a rewrite target.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TranscriptRow {
@@ -183,7 +176,7 @@ impl fmt::Debug for TranscriptRow {
 pub type RewriteTarget = TranscriptRow;
 pub type ContextRow = TranscriptRow;
 
-/// Reusable local cache behavior. Recovery commits for validated final output remain mandatory.
+// Final output is still committed for recovery whatever this says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalCacheMode {
@@ -192,7 +185,6 @@ pub enum LocalCacheMode {
     MemoryOnly,
 }
 
-/// Provider-side prefix cache behavior, disclosed separately from the local exact cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderCacheMode {
@@ -208,7 +200,7 @@ pub struct CachePolicy {
     pub provider: ProviderCacheMode,
 }
 
-/// A complete, immutable provider request. Its custom `Debug` never emits prompt or transcript text.
+// `Debug` must never print the prompt or the transcript.
 pub struct HostedRequest {
     pub call_id: CallId,
     pub group_id: RequestGroupId,
@@ -221,8 +213,6 @@ pub struct HostedRequest {
     pub targets: Vec<RewriteTarget>,
     pub context: Vec<ContextRow>,
     pub prompt: CanonicalPrompt,
-    /// Precomputed opaque provider prefix identity. It is present only when the selected provider cache
-    /// policy requires one and cannot expose account, prompt, or transcript text.
     pub provider_cache_key: Option<crate::ProviderCacheKey>,
     pub deadline: MonotonicDeadline,
     pub cache_policy: CachePolicy,
@@ -304,11 +294,8 @@ impl ModelCatalog {
     }
 }
 
-/// Secret-free credential source labels suitable for UI projection.
-///
-/// The AWS variants name only the *flavor* of resolution. Account ids, role ARNs, profile names, and
-/// credential-file paths are deliberately unrepresentable here; the app projects those separately as
-/// non-secret preferences.
+// Names only how a credential was found: account ids, role ARNs, profile names and paths must not
+// appear here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialSourceKind {
@@ -324,7 +311,7 @@ pub enum CredentialSourceKind {
     AwsSso,
 }
 
-/// Secret-free credential state. Tokens, keys, provider bodies, and credential paths cannot be represented.
+// Tokens, keys, provider responses and credential paths must not appear here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum CredentialState {
@@ -350,14 +337,14 @@ pub enum CredentialState {
     },
 }
 
-/// The exact visible Vertex unarmed warning; callers must not decorate or paraphrase it.
+// Shown exactly as written; callers must not decorate or paraphrase it.
 pub const VERTEX_UNARMED_WARNING: &str = "gcloud token isn't armed";
 
 pub trait CredentialSource: Send {
     fn resolve(&mut self) -> CredentialState;
 }
 
-/// Content-free error taxonomy that may be persisted.
+// Content-free, so it can be persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -404,7 +391,7 @@ impl fmt::Display for ErrorCode {
     }
 }
 
-/// Sanitized domain error. It intentionally has no free-form provider message/body field.
+// No free-form message on purpose: a provider's text can quote user content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("{code}")]
 pub struct PostprocessError {
@@ -417,7 +404,7 @@ impl From<ErrorCode> for PostprocessError {
     }
 }
 
-/// Why local work was asked to stop. Cancellation remains best effort after dispatch.
+// Best effort once a call has been dispatched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 #[serde(rename_all = "snake_case")]
@@ -458,12 +445,16 @@ impl CancellationReason {
             | Self::WordBankChanged
             | Self::ModelChanged => ErrorCode::Superseded,
             Self::Deadline => ErrorCode::Timeout,
-            _ => ErrorCode::Canceled,
+            Self::Explicit
+            | Self::MasterDisabled
+            | Self::LaneDisabled
+            | Self::SessionEnded
+            | Self::Shutdown => ErrorCode::Canceled,
         }
     }
 }
 
-/// A cloneable, runtime-free cancellation flag. The first reason wins deterministically.
+// The first reason wins.
 #[derive(Clone, Default)]
 pub struct CancellationToken {
     reason: Arc<AtomicU8>,
@@ -482,7 +473,6 @@ impl CancellationToken {
         Self::default()
     }
 
-    /// Returns `true` only for the caller that records the first cancellation reason.
     pub fn cancel(&self, reason: CancellationReason) -> bool {
         self.reason
             .compare_exchange(0, reason as u8, Ordering::AcqRel, Ordering::Acquire)
@@ -505,7 +495,6 @@ impl CancellationToken {
     }
 }
 
-/// Common identity carried by every provider event, including late terminal events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventContext {
     pub call_id: CallId,
@@ -517,7 +506,7 @@ pub struct EventContext {
 
 pub const MAX_TEXT_DELTA_BYTES: usize = 8 * 1024;
 
-/// One bounded accepted text delta. Debug output is always redacted.
+// `Debug` is always redacted.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TextDelta(String);
 
@@ -557,7 +546,7 @@ pub enum CacheObservation {
     ProviderImplicit,
 }
 
-/// Event payloads contain only typed text deltas or content-free metadata—never provider bodies or secrets.
+// Never a provider response or a secret.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ProviderEventKind {
     Queued,
@@ -671,7 +660,7 @@ impl fmt::Debug for ProviderOutput {
     }
 }
 
-/// Monotonic phase durations in microseconds. An unobserved phase is `None`, never zero-filled.
+// A phase nobody observed is `None` and never zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LatencyFields {
     pub queue_us: Option<u64>,
@@ -705,7 +694,7 @@ impl fmt::Debug for ProviderTerminal {
     }
 }
 
-/// Blocking domain seam. Implementations may hide a private runtime, but callers never depend on it.
+// Callers must not depend on whatever runtime an implementation uses.
 pub trait ProviderAdapter: Send {
     fn descriptor(&self) -> ProviderDescriptor;
 

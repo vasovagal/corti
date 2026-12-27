@@ -1,60 +1,47 @@
-//! Pure scalar policy for live filing boundaries. The caller owns the source clock, PCM, native
-//! state and filing. A selected source fence is neither a decoder flush nor proof of settlement.
-//!
-//! Natural cuts require native-certified whole-region ownership intervals after both channels have
-//! been pushed and drained. Ordinary natural filing must preserve native VAD/resampler state. The
-//! supported fixed source-rate range here is 8–192 kHz; this is not an arbitrary-rate proof.
+// Choosing a cut neither flushes the decoder nor proves that anything has settled; the caller owns
+// the clock, audio, native state and filing.
 
-use std::{fmt, time::Duration};
+use std::num::TryFromIntError;
+use std::time::Duration;
+
+use thiserror::Error;
 
 const MAX_ADMISSION_FRAMES: u64 = 4096;
 const MAX_SPEECH_AND_SLACK: Duration = Duration::from_secs(21);
 
-/// Invalid inputs fail before changing a due latch or selected fence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Must fail before any latch or selected fence changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum BoundaryError {
+    #[error("boundary source rate must be between 8000 and 192000 Hz")]
     UnsupportedRate,
+    #[error("boundary window must contain at least one source frame")]
     EmptyWindow,
+    #[error("boundary frame arithmetic overflow")]
     Overflow,
+    #[error("invalid boundary source observation")]
     InvalidObservation,
+    #[error("text cap cannot select an empty source window")]
     EmptyTextCut,
 }
 
-impl fmt::Display for BoundaryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::UnsupportedRate => "boundary source rate must be between 8000 and 192000 Hz",
-            Self::EmptyWindow => "boundary window must contain at least one source frame",
-            Self::Overflow => "boundary frame arithmetic overflow",
-            Self::InvalidObservation => "invalid boundary source observation",
-            Self::EmptyTextCut => "text cap cannot select an empty source window",
-        })
-    }
-}
-
-impl std::error::Error for BoundaryError {}
-
-/// Inclusive range of admissible source-frame cuts, not an audio span or word timestamps.
+// Bounds a cut position, never the extent of audio or words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceInterval {
     pub first: u64,
     pub last: u64,
 }
 
-/// The caller translates native track-local positions using the existing track origin exactly once.
+// Translate native positions by the track's origin exactly once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackBoundary {
-    /// No input has ever established this track. Temporarily absent established tracks are not this.
+    // Never means a track that is only silent for now.
     NeverPresent,
     Established {
-        /// First owned source position for this track in the current window (at least its origin).
         start_frame: u64,
-        /// Actual source delivery to the channel; received input held by AEC does not count yet.
+        // Input still held by echo cancellation doesn't count yet.
         delivered_through: u64,
-        /// Supply only while native has neither an open nor a queued region AND proves ownership.
-        /// The lower bound includes every attempted REGION end, including failed/empty attempts,
-        /// independently of report eviction/draining. The upper bound proves no future region can
-        /// start earlier. Boolean idle, dwell time, empty polls and word times are insufficient.
+        // Give this only when native has no open or queued region and proves both bounds; idle
+        // flags, elapsed quiet and word times prove nothing.
         natural: Option<SourceInterval>,
     },
 }
@@ -90,7 +77,7 @@ impl TrackBoundary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForceReason {
     Deadline,
-    /// Explicit resource escape: a full text cap cannot wait while accumulating more text.
+    // A full text cap can't wait for a natural cut.
     TextCap,
 }
 
@@ -100,7 +87,7 @@ pub enum BoundaryKind {
     Forced(ForceReason),
 }
 
-/// Immutable ownership end once selected. Data beyond it belongs to the next window.
+// Immutable once selected; later data belongs to the next window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundaryFence {
     pub frame: u64,
@@ -109,42 +96,34 @@ pub struct BoundaryFence {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundaryStep {
-    /// Always 1..=4096. Clip further to the available producer chunk before admission.
-    Admit { frames: u64 },
-    /// Admit zero more frames to THIS owned window. Latch a native forced fence before delivering
-    /// later input, whose bounded reserve belongs to the next window. Repeated observations return
-    /// the same fence; consume/file it once, then replace this policy for the next window.
+    // Between 1 and 4096; clip it to the available chunk as well.
+    Admit {
+        frames: u64,
+    },
+    // Latch the native fence before delivering later input, and use this fence once however often
+    // it is reported.
     Selected {
         fence: BoundaryFence,
-        /// Delivery coverage only. Even true does not certify native settlement or durable filing.
-        /// At/before a late track's start there are no old-window samples for that track to deliver.
+        // Covers delivery only, not native settlement or durable filing.
         delivery_complete: bool,
-        /// Reset native state at this ordinary boundary using the separately proved maintenance
-        /// settlement handshake. This never changes the fence kind/frame or proves reset success.
-        /// The caller records actual maintenance degradation independently of the ordinary kind.
+        // Asks for a reset at this boundary and doesn't say that one succeeded.
         reset_for_maintenance: bool,
     },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Observation {
-    /// Caller-owned monotonic received-source endpoint, distinct from either channel's delivery.
+    // Received at the source, which is ahead of either channel's delivery.
     pub received_through: u64,
     pub tracks: [TrackBoundary; 2],
-    /// The caller must bound text BEFORE insertion; this flag does not authorize dropping output.
-    /// Oversized/omitted output needs the existing processing-loss/fallback path separately.
+    // Bound the text before inserting it: this flag never permits dropping output.
     pub text_full: bool,
-    /// Request native maintenance at the next ORDINARY selected boundary. The request is sticky;
-    /// it never makes a window due or changes its admission, cut frame or kind. Arm early enough:
-    /// caller/native capacity validation must cover the next nominal + deferral boundary and its
-    /// delivery/settlement/replay/admission reserve, rejecting impossible capacity before admission.
-    /// This policy derives no native capacity/rate math. A selected fence and reset flag are final.
+    // Sticky, and only takes effect at the next ordinary boundary, so arm it while native capacity
+    // still covers that whole window.
     pub maintenance_armed: bool,
 }
 
-/// One window's fixed-size deterministic policy: no heap, clock, queue, PCM or native operations.
-/// Nominal frames are the caller's UNCHANGED minimum of configured duration and existing audio cap.
-/// Additional deferral/settlement storage must be reserved separately; this policy allocates none.
+// Allocates nothing: the caller reserves the audio for deferral and settlement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundaryPolicy {
     start_frame: u64,
@@ -156,8 +135,8 @@ pub struct BoundaryPolicy {
 }
 
 impl BoundaryPolicy {
-    /// Deferral is ceil(rate * (configured 20 s max-speech + actual min-silence + 1 s slack)),
-    /// exactly 22 s at the current 1 s min-silence. The native 20 s setting is not a hard split.
+    // 20 s of speech, the minimum silence and 1 s of slack; the native 20 s limit isn't a hard
+    // split.
     pub fn new(
         start_frame: u64,
         nominal_frames: u64,
@@ -180,7 +159,7 @@ impl BoundaryPolicy {
                 .ok_or(BoundaryError::Overflow)?
                 .div_ceil(1_000_000_000),
         )
-        .map_err(|_| BoundaryError::Overflow)?;
+        .map_err(|TryFromIntError { .. }| BoundaryError::Overflow)?;
         let nominal_end = start_frame
             .checked_add(nominal_frames)
             .ok_or(BoundaryError::Overflow)?;
@@ -205,10 +184,9 @@ impl BoundaryPolicy {
         self.deferral_frames
     }
 
-    /// Checked maximum old-window ownership, excluding separately bounded settlement/next PCM.
-    /// Use this in allocation arithmetic, without reducing the caller's nominal window to fit.
+    // Use this for allocation and leave the nominal window as it is.
     pub fn maximum_owned_frames(&self) -> u64 {
-        // Construction already checked start + nominal + deferral.
+        // The constructor has already checked this sum.
         self.nominal_end - self.start_frame + self.deferral_frames
     }
 
@@ -216,9 +194,8 @@ impl BoundaryPolicy {
         self.selected
     }
 
-    /// Observe only after both channels' available old polls/reports have been drained. Until a
-    /// fence is selected, obey each admission limit; do not submit a large chunk past the deadline.
-    /// After selection, further input may release AEC/native tails but never moves the old fence.
+    // Drain both channels first, and never submit past an admission limit until a fence is
+    // selected.
     pub fn observe(&mut self, observation: Observation) -> Result<BoundaryStep, BoundaryError> {
         let Observation {
             received_through,
@@ -262,8 +239,8 @@ impl BoundaryPolicy {
         }
         let natural =
             due.and_then(|due| common_natural_cut(self.start_frame, due, received_through, tracks));
-        // A proved natural cut wins even when observed exactly at the deadline/text cap.
-        // Maintenance only annotates this ordinary decision; it never chooses an earlier cut.
+        // A proven natural cut wins even at the deadline or the text cap; maintenance never picks
+        // an earlier one.
         let fence = if let Some(frame) = natural {
             Some(BoundaryFence {
                 frame,
@@ -309,7 +286,7 @@ fn common_natural_cut(
     received: u64,
     tracks: [TrackBoundary; 2],
 ) -> Option<u64> {
-    // No empty cuts. Construction checked that window_start + nominal is representable.
+    // Never an empty cut; the constructor checked the sum.
     let mut first = due.max(window_start.checked_add(1)?);
     let mut last = received;
     for track in tracks {
@@ -320,8 +297,7 @@ fn common_natural_cut(
         } = track
         {
             let natural = natural?;
-            // Conservatively restrict natural cuts to the established track's owned interval.
-            // A late origin does not prove silence or ownership of its missing earlier prefix.
+            // A track that began late proves nothing about the time before its start.
             first = first.max(start_frame).max(natural.first);
             last = last.min(delivered_through).min(natural.last);
         }
@@ -390,8 +366,7 @@ mod tests {
     #[test]
     fn boolean_idle_and_quiet_dwell_without_onset_proof_cannot_cut() {
         let mut p = policy(0, 100);
-        // Rejected proposed baseline: both idle flags plus arbitrary elapsed quiet certify NOW.
-        // Native may still hide a min-speech onset before that frame. No proof is supplied here.
+        // Idle flags prove nothing: native may still hold a short onset before this frame.
         let boolean_idle = [true, true];
         let dwell_elapsed = true;
         assert!(boolean_idle.into_iter().all(|idle| idle) && dwell_elapsed);
@@ -405,7 +380,6 @@ mod tests {
     #[test]
     fn historical_common_interval_includes_attempted_empty_failed_and_capped_extents() {
         let mut p = policy(100, 100);
-        // Native lower bounds already include all attempts, not merely surviving words/reports.
         let tracks = [
             present(100, 360, Some((230, 320))),
             present(100, 310, Some((250, 300))),
@@ -493,8 +467,6 @@ mod tests {
                 Ok(selected(deadline, force, false))
             );
         }
-        // Actual finish-only AEC delivery may complete with no new source; the policy has no EOF
-        // shortcut, cannot flush native state, and does not claim this coverage is settlement.
         let ready = [present(0, deadline, Some((100, deadline))); 2];
         let mut changed = observation(deadline, ready);
         changed.text_full = true;
@@ -562,7 +534,6 @@ mod tests {
         let force = selected(30, BoundaryKind::Forced(ForceReason::TextCap), true);
         assert_eq!(p.observe(full), Ok(force));
         assert_eq!(p.due_frame(), Some(20));
-        // Neither a new due crossing, a cleared cap nor a new native proof creates another fence.
         assert_eq!(
             p.observe(observation(
                 1_000_000,
@@ -693,7 +664,7 @@ mod tests {
                 delivery_complete,
                 reset_for_maintenance: true,
             },
-            admit => admit,
+            BoundaryStep::Admit { .. } => step,
         }
     }
 
@@ -718,7 +689,6 @@ mod tests {
         assert_eq!(p.observe(now), Ok(BoundaryStep::Admit { frames: 100 }));
         assert_eq!(p.due_frame(), None);
         assert_eq!(p.selected_fence(), None);
-        // A late track with no earlier ownership does not change the ordinary common cut.
         let ready = observation(
             120,
             [

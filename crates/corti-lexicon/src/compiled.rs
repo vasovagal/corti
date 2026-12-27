@@ -1,10 +1,7 @@
-//! One idempotent substitution pass over text.
-
 use corti_transcribe::segment::{PositionedEdits, TextRule, TracedText};
 
 use crate::document::{LexiconDocument, LexiconError, LexiconRule};
 
-/// A rule rendered for the hosted prompt: the pair the paid rewrite should apply as well.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Correction {
     pub from: String,
@@ -13,16 +10,11 @@ pub struct Correction {
 
 struct CompiledRule {
     id: String,
-    /// The `from` text as chars, lowercased when the rule is case-insensitive.
     pattern: Vec<char>,
     to: String,
     case_insensitive: bool,
 }
 
-/// The lexicon ready to apply: rules sorted longest-first so a phrase beats the words inside it,
-/// matched left to right at word boundaries, each match replaced once and never re-examined, so
-/// applying the result again changes nothing. Compilation refuses a rule set under which some rule's
-/// replacement would itself be rewritten.
 pub struct CompiledLexicon {
     rules: Vec<CompiledRule>,
     revision: u64,
@@ -61,9 +53,8 @@ impl CompiledLexicon {
             revision: document.revision(),
             digest: document.content_digest().to_owned(),
         };
-        // A replacement that some rule would rewrite again is refused: a second pass over the same
-        // text must be a no-op. A rule whose pattern matches its own replacement without changing it
-        // (`vagus` → `Vagus`) is a fixed point and fine.
+        // A second pass must change nothing, so a replacement that some rule would rewrite is
+        // refused; a rule that only fixes case is a fixed point.
         for rule in document.rules() {
             if compiled.apply(&rule.to).is_some() {
                 return Err(LexiconError::SelfMatching(rule.id.clone()));
@@ -96,7 +87,6 @@ impl CompiledLexicon {
         &self.digest
     }
 
-    /// The rules as prompt corrections (in application order).
     pub fn corrections(&self) -> Vec<Correction> {
         self.rules
             .iter()
@@ -107,19 +97,16 @@ impl CompiledLexicon {
             .collect()
     }
 
-    /// Apply every rule once, left to right. `Some` only when the text changed.
     pub fn apply(&self, text: &str) -> Option<String> {
         let (out, applied) = self.apply_counting(text);
         (applied > 0 && out != text).then_some(out)
     }
 
-    /// [`apply`](Self::apply) plus how many matches were replaced.
     pub fn apply_counting(&self, text: &str) -> (String, usize) {
         self.apply_counting_inner(text, None)
     }
 
-    /// Actual winning replacements, with input/output UTF-8 offsets and selected rule IDs.
-    /// A capped trace can be incomplete; the substitution output remains identical to apply.
+    // A capped trace can be incomplete; the substituted text never is.
     pub fn apply_traced(&self, text: &str) -> TracedText {
         let mut edits = PositionedEdits::default();
         let (out, applied) = self.apply_counting_inner(text, Some(&mut edits));
@@ -195,7 +182,6 @@ impl CompiledLexicon {
         (out, applied)
     }
 
-    /// The ids of the rules that would fire on `text`, for the review tool's dry runs.
     pub fn matching_rule_ids(&self, text: &str) -> Vec<&str> {
         let mut ids = Vec::new();
         for rule in &self.rules {
@@ -252,9 +238,8 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '\'' || c == '’'
 }
 
-/// Shape the replacement like the matched text when the rule is case-insensitive: an all-caps match
-/// yields an all-caps replacement, a capitalised match capitalises the replacement, anything else is
-/// used as written (so a rule can deliberately fix case, `vagus` → `Vagus`).
+// Text that is neither all caps nor capitalised takes the replacement as written, so a rule can
+// deliberately fix case.
 fn adapt_case(to: &str, matched: &[char], case_insensitive: bool) -> String {
     if !case_insensitive {
         return to.to_owned();

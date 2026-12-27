@@ -1,4 +1,4 @@
-//! Synthetic-only native #155 matrix runner. The Python owner seals every input before this test.
+// The Python runner seals every input before this test starts.
 
 use super::*;
 use crate::asr::DecodedRegion;
@@ -84,7 +84,7 @@ impl RegionDecoder for AuditedDecoder {
             .last()
             .is_none_or(|(_, previous_end, _)| start >= *previous_end);
         audit.pcm_exact_and_once &= exact && once;
-        // Noncryptographic PCM diagnostic. Input WAVs and source files are independently SHA-256 sealed.
+        // Not cryptographic; the inputs are sealed with SHA-256 separately.
         let fingerprint = samples
             .iter()
             .flat_map(|sample| sample.to_bits().to_le_bytes())
@@ -382,7 +382,10 @@ fn run_cell(
                     }) {
                         BoundaryProgress::OldSettled(actual) => assert_eq!(actual, *token),
                         BoundaryProgress::Waiting => settled = false,
-                        other => panic!("native boundary did not settle: {other:?}"),
+                        other @ (BoundaryProgress::TerminalUnsettled(_)
+                        | BoundaryProgress::Ended) => {
+                            panic!("native boundary did not settle: {other:?}")
+                        }
                     }
                     run.drain();
                 }
@@ -394,7 +397,6 @@ fn run_cell(
                         accepted[0], accepted[1], origins[0], origins[1], runs[0].live.win.fed, runs[1].live.win.fed
                     )
                     .unwrap();
-                    // All old words/reports are drained before the first acknowledgement can replay.
                     for (run, token) in runs.iter_mut().zip(tokens) {
                         run.live.acknowledge_boundary(*token).unwrap();
                     }

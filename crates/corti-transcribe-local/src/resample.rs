@@ -1,8 +1,5 @@
-//! Give the native windowed-sinc resampler one source-packet schedule for every caller.
-//!
-//! Sherpa's interior dot product and history-edge accumulation can round differently. Passing arbitrary
-//! caller chunks therefore changes low sample bits and can change recognition. Fixed source packets make
-//! batch and live choose the same arithmetic paths without changing the filter, cutoff or output clock.
+// Native rounds differently depending on the caller's chunks, which can change recognition, so
+// every caller gets the same fixed packets.
 
 use sherpa_onnx::LinearResampler;
 
@@ -12,8 +9,7 @@ pub(crate) const PACKET_FRAMES: usize = 512;
 
 pub(crate) struct Resampler {
     native: LinearResampler,
-    // Fixed staging: 2 KiB and at most 511 waiting source frames, independent of recording length.
-    // Returned PCM still scales with the supplied input; this does not make a whole-input call bounded.
+    // Bounds the staging only: the returned audio still grows with the input.
     packet: [f32; PACKET_FRAMES],
     filled: usize,
 }
@@ -42,9 +38,8 @@ impl Resampler {
         output
     }
 
-    /// Finish an epoch and reset both packet phase and native history. The final partial packet uses
-    /// the same non-flushing call as full packets; only the following empty call flushes the native tail.
-    /// Empty/repeated finishes emit nothing. Callers must deliver this tail before starting a new epoch.
+    // Only the empty call after the last packet flushes native, and it must happen before a new
+    // epoch starts.
     pub(crate) fn finish(&mut self) -> Vec<f32> {
         let mut output = Vec::new();
         if self.filled != 0 {

@@ -1,10 +1,4 @@
-//! Fixed, content-free activity observations in the existing quality record.
-//!
-//! A positive observation is historical evidence, not continuous coverage. Only one complete
-//! traversal can supply an extent proof; merging partial snapshots never creates one. A complete
-//! retry can supply its own proof while prior uncertainty remains visible. Input IDs
-//! must identify the same immutable pre-AEC signal and availability history across retries. They
-//! are opaque, bounded caller bindings, not filenames, transcript content, or storage authority.
+// Merging partial snapshots never proves a complete traversal.
 
 use serde::{Deserialize, Serialize};
 
@@ -29,9 +23,7 @@ impl ActivityScope {
     }
 }
 
-/// Stable identity of the actual pre-AEC input, including its layout/availability interpretation.
-/// A cleaned redo, another recording, or a changed interpretation must have a different identity.
-/// The retained rate is fixed for this input even when its source epochs change rates.
+// A redone cleanup or a changed interpretation needs a different identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ActivityInput {
     identity: [u8; 32],
@@ -72,8 +64,7 @@ pub enum FarReference {
     Absent,
 }
 
-/// Evidence for a single full traversal [0, end_frame) of its containing scope's exact input/rate.
-/// Private construction prevents callers from promoting a union of partial runs to completion.
+// Private, so callers can't promote a union of partial runs to a complete one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct ActivityExtent {
     pub(crate) end_frame: u64,
@@ -91,7 +82,7 @@ pub struct ActivityEvidence {
     pub(crate) uncertain: bool,
     pub(crate) binding_conflict: bool,
     pub(crate) proof_conflict: bool,
-    /// Conservative lower bound for this scope, max-merged across retries, never a unique-run total.
+    // A lower bound merged by maximum, not a count of distinct runs.
     #[serde(default)]
     pub(crate) omitted_runs: u64,
     pub(crate) complete: Option<ActivityExtent>,
@@ -102,8 +93,8 @@ impl ActivityEvidence {
         self.input
     }
 
-    /// Input authority for a new traversal. Historical uncertainty alone does not invalidate the
-    /// binding, but a conflicting identity/rate/extent or contradictory complete proof does.
+    // Older uncertainty doesn't invalidate the binding, but a conflicting identity, rate or extent
+    // does.
     pub fn unambiguous_input(&self) -> Option<ActivityInput> {
         (!self.binding_conflict && !self.proof_conflict)
             .then_some(self.input)
@@ -118,13 +109,11 @@ impl ActivityEvidence {
         self.omitted_runs
     }
 
-    /// Historical uncertainty is sticky even after a later complete traversal.
+    // Sticky even after a later complete traversal.
     pub fn uncertain(&self) -> bool {
         self.uncertain || self.binding_conflict || self.proof_conflict
     }
 
-    /// Independently complete traversal, despite any older observation uncertainty. Conflicting
-    /// input/rate/end bindings or a complete-zero/nonzero contradiction invalidate this projection.
     pub fn complete_end_frame(&self) -> Option<u64> {
         (!self.binding_conflict && !self.proof_conflict)
             .then_some(self.complete)
@@ -205,9 +194,6 @@ impl ActivityEvidence {
     }
 }
 
-/// Three fixed slots. There is no per-attempt vector, audio, level history, or second quality ledger.
-/// Scoped omitted-run counts are conservative maxima over comparable retries. Conflicting inputs
-/// retain the conflict and lower bounds, not an exact unique-run total or per-input identity list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QualityActivity {
     #[serde(default)]
@@ -221,7 +207,6 @@ pub struct QualityActivity {
 }
 
 impl QualityActivity {
-    /// Degraded activity omissions saturated without changing source-loss accounting authority.
     pub fn omissions_saturated(&self) -> bool {
         self.omission_counter_saturated
     }

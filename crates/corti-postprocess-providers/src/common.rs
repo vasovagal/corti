@@ -9,6 +9,7 @@ use corti_postprocess::{
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::cause::coded;
 use crate::transport::{
     Clock, CredentialError, HttpResponse, HttpTransport, RequestDelivery, TransportError,
     TransportErrorKind,
@@ -21,9 +22,8 @@ const MAX_EVENT_TEXT_DELTA_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectAdapterOptions {
-    /// Per-request output cap sent to the provider, further limited by the selected catalog descriptor.
     pub max_output_tokens: u64,
-    /// Maximum SSE bytes accepted for one response before failing closed.
+    // A longer response fails.
     pub max_stream_bytes: usize,
 }
 
@@ -36,12 +36,8 @@ impl Default for DirectAdapterOptions {
     }
 }
 
-/// Whether a served model id may stand in for the requested one.
-///
-/// Providers echo dated or numbered snapshots of an alias (`gpt-5-2025-08-07`, `gemini-2.5-flash@001`,
-/// `claude-sonnet-4-5-20250929`): the same model, so they are accepted. Anything else — including a
-/// sibling such as `gpt-5-mini` for `gpt-5` or `gemini-2.5-flash-lite` for `gemini-2.5-flash` — is a
-/// substitution and is refused; pricing and telemetry stay keyed by the requested id.
+// Providers echo a dated snapshot of an alias, which is the same model; a sibling such as
+// `gpt-5-mini` is a substitution and is refused.
 pub fn served_model_matches(served: &str, requested: &str) -> bool {
     if served == requested {
         return true;
@@ -64,8 +60,7 @@ fn is_version_token(value: &str) -> bool {
         && !value.contains("--")
 }
 
-/// A provider error `code`/`status`/`param` is safe to log only when it is a short identifier; anything
-/// longer or with other characters could be free-form text and is replaced by `-`.
+// Only a short identifier is safe to log; anything else could be free-form text.
 pub(crate) fn sanitized_identifier(value: Option<&str>) -> &str {
     match value {
         Some(value)
@@ -99,8 +94,7 @@ pub enum CacheKeyError {
     Unavailable,
 }
 
-/// Injected source for OpenAI's opaque `prompt_cache_key`. Implementations should derive it with the
-/// domain crate's HMAC-backed `ProviderCacheKey` contract; readable prompt/account values must not be used.
+// Never derive this from a readable prompt or account value.
 pub trait ProviderCacheKeySource: Send {
     fn key_for(&mut self, request: &HostedRequest) -> Result<ProviderCacheKey, CacheKeyError>;
 }
@@ -176,10 +170,10 @@ pub(crate) fn parse_output(
     match task {
         PromptTask::Rewrite => serde_json::from_str::<RewriteOutput>(text)
             .map(ProviderOutput::Rewrite)
-            .map_err(|_| ErrorCode::MalformedOutput.into()),
+            .map_err(|error| coded(&error, ErrorCode::MalformedOutput).into()),
         PromptTask::Question => serde_json::from_str::<QuestionOutput>(text)
             .map(|output| ProviderOutput::Question(QuestionTerminal { output }))
-            .map_err(|_| ErrorCode::MalformedOutput.into()),
+            .map_err(|error| coded(&error, ErrorCode::MalformedOutput).into()),
     }
 }
 
@@ -248,7 +242,7 @@ pub(crate) struct SendFailure {
     pub dispatched: bool,
 }
 
-/// Send with at most one retry, and only when the transport proves zero request-body bytes were sent.
+// Retries once, and only when the transport proves that no body byte was sent.
 pub(crate) fn send_with_retry(
     transport: &mut dyn HttpTransport,
     clock: &dyn Clock,
@@ -516,5 +510,5 @@ impl Timing {
 }
 
 pub(crate) fn json_bytes(value: &Value) -> Result<Vec<u8>, PostprocessError> {
-    serde_json::to_vec(value).map_err(|_| ErrorCode::Internal.into())
+    serde_json::to_vec(value).map_err(|error| coded(&error, ErrorCode::Internal).into())
 }

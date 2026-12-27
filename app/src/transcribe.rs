@@ -169,7 +169,7 @@ impl Backend {
             language: self.cfg.language.clone(),
             ..AwsOptions::new(bucket)
         };
-        AwsTranscriber::new(sdk, opts).transcribe_with_quality(audio, meta, quality)
+        Ok(AwsTranscriber::new(sdk, opts).transcribe_with_quality(audio, meta, quality)?)
     }
 
     /// Describe the exact cloud staging a durable attempt will own. The pipeline persists this before the
@@ -223,7 +223,7 @@ impl Backend {
                 delete_after: false,
                 ..AwsOptions::new(staging.bucket.clone())
             };
-            AwsTranscriber::new(&sdk, opts).cleanup_staged(&staging.job_name)
+            Ok(AwsTranscriber::new(&sdk, opts).cleanup_staged(&staging.job_name)?)
         }
         #[cfg(not(feature = "aws"))]
         anyhow::bail!(
@@ -253,7 +253,7 @@ impl Backend {
             // shipping constants; the app keeps them at default until a tuned default is adopted.
             ..LocalConfig::default()
         };
-        LocalTranscriber::new(cfg).transcribe_with_quality(audio, meta, quality)
+        Ok(LocalTranscriber::new(cfg).transcribe_with_quality(audio, meta, quality)?)
     }
 }
 

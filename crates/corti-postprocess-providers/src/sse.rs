@@ -1,5 +1,6 @@
 use std::str;
 
+use crate::cause::coded;
 use corti_postprocess::{ErrorCode, PostprocessError};
 
 const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
@@ -10,8 +11,7 @@ pub(crate) struct SseEvent {
     pub data: String,
 }
 
-/// Incremental, bounded SSE decoder that accepts LF, CRLF, and CR line endings and arbitrary byte chunk
-/// boundaries (including boundaries inside UTF-8 code points).
+// A chunk may end anywhere, including inside a UTF-8 character.
 pub(crate) struct SseDecoder {
     pending_line: Vec<u8>,
     event_lines: Vec<Vec<u8>>,
@@ -99,7 +99,9 @@ impl SseDecoder {
         let mut event = None;
         let mut data = Vec::new();
         for line in lines {
-            let line = str::from_utf8(&line).map_err(|_| malformed())?;
+            let line = str::from_utf8(&line).map_err(|error| {
+                PostprocessError::from(coded(&error, ErrorCode::MalformedOutput))
+            })?;
             if line.starts_with(':') {
                 continue;
             }
@@ -115,7 +117,6 @@ impl SseDecoder {
                     event = Some(value.to_owned());
                 }
                 "data" => data.push(value.to_owned()),
-                // `id`, `retry`, and extension fields do not affect provider event decoding.
                 _ => {}
             }
         }

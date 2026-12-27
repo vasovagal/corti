@@ -1,61 +1,36 @@
-//! In-place note writes for live inbox filing (ADR 0010).
-//!
-//! ADR 0001 confines corti to `vagus add-note`; ADR 0010 amends that with exactly four operations,
-//! all against a path `--print-path` returned: **append** body content (live segments, or a failure
-//! annotation), **flip** the state line in place when the transcript is final, **rewrite** the body
-//! when the batch path supersedes a partial live note, and **delete** the note when its recording is
-//! discarded (a plain `remove_file` at the call site — the first three live here).
-//! The capture-quality amendment also permits refreshing only Corti's provenance on that same owned
-//! note, preserving its existing body and inode.
-//!
-//! ## The state-line contract (issue #87)
-//! The first corti-authored body line (right under vagus's `# <title>` heading) is exactly
-//! [`STATE_TRANSCRIBING`] while segments are streaming in and exactly [`STATE_TRANSCRIBED`] — padded
-//! with one trailing space to the **same byte width** — once final. Inbox agents key off this line.
-//! [`flip_state`] seeks and overwrites only those bytes: no rename, no truncation, no full-file
-//! rewrite, so a `tail -f` follower keeps its inode and never observes the file shrink mid-stream.
-
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
-
+use crate::error::NoteError;
 use crate::provenance::TranscriptProvenance;
 
-/// State line while live segments are still being appended.
+type Result<T> = std::result::Result<T, NoteError>;
+
 pub const STATE_TRANSCRIBING: &str = "State: transcribing";
-/// Final state line. The trailing space pads it to the byte width of [`STATE_TRANSCRIBING`] so the
-/// flip is a same-width in-place overwrite.
+// The trailing space pads this to the width of `STATE_TRANSCRIBING`, so the flip overwrites in
+// place.
 pub const STATE_TRANSCRIBED: &str = "State: transcribed ";
 
 const MAX_PREFIX_BYTES: usize = 64 * 1024;
 const BODY_MOVE_BYTES: usize = 64 * 1024;
 
-/// Opaque authority for the one note path returned for the current recording.
-///
-/// The handle intentionally exposes no vault discovery, sibling traversal, general read, or path accessor.
-/// It can only perform Corti's bounded-prefix, same-inode transcript/provenance rewrite. Provider adapters
-/// accept typed transcript rows and therefore have no reason or API surface to receive this handle.
+// Exposes no path and no read, so a holder can only rewrite this recording's own note.
 #[derive(Clone)]
 pub struct CurrentNote {
     path: PathBuf,
 }
 
 impl CurrentNote {
-    /// Bind the exact path returned by `vagus add-note --print-path` or recovered from this recording's
-    /// durable checkpoint. Callers remain responsible for preserving that ownership chain.
+    // The path must come from `vagus add-note --print-path` or this recording's own checkpoint.
     pub fn from_returned_path(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        ensure!(
-            !path.as_os_str().is_empty(),
-            "current-note path must not be empty"
-        );
+        if path.as_os_str().is_empty() {
+            return Err(NoteError::EmptyPath);
+        }
         Ok(Self { path })
     }
 
-    /// Replace this recording's transcript body and Corti provenance while preserving the note inode and
-    /// bounded frontmatter/title prefix. The helper reads only that prefix; it never returns vault text.
     pub fn rewrite_transcript(
         &self,
         new_body: &str,
@@ -64,13 +39,8 @@ impl CurrentNote {
         rewrite_body_with_provenance(&self.path, new_body, provenance)
     }
 
-    /// Refresh only Corti's frontmatter on this owned note, keeping its title, state and arbitrary body
-    /// bytes intact. Prefix validation is bounded to 64 KiB and finishes before mutation. If the prefix
-    /// changes length, the body is moved internally with one 64 KiB buffer; no text is returned or logged.
-    ///
-    /// This shares the existing same-inode rewrite's durability window: a write/sync failure or crash
-    /// during the move can leave an incomplete rewrite. It is not an atomic replacement. The caller must
-    /// serialize this operation with appends/state flips for this recording.
+    // Not atomic: a crash mid-move can leave an incomplete rewrite, and callers must serialize it
+    // with appends and state flips.
     pub fn refresh_provenance(&self, provenance: &TranscriptProvenance) -> Result<()> {
         refresh_provenance_in_place(&self.path, provenance)
     }
@@ -82,67 +52,62 @@ impl fmt::Debug for CurrentNote {
     }
 }
 
-/// Append `text` to the note as one durable chunk. [`File::sync_all`](std::fs::File::sync_all) is the
-/// explicit crash boundary: after this returns, an app or macOS crash may lose a later in-memory chunk but
-/// must not lose this one. A plain `Write::flush` is insufficient because `File` is unbuffered in userspace
-/// and the dirty pages may still exist only in the kernel cache.
+// `flush` does nothing for a `File`; only `sync_all` makes the chunk survive a crash.
 pub fn append(path: &Path, text: &str) -> Result<()> {
     let mut f = std::fs::OpenOptions::new()
         .append(true)
         .open(path)
-        .with_context(|| format!("opening {} for append", path.display()))?;
+        .map_err(NoteError::file("opening", path, " for append"))?;
     f.write_all(text.as_bytes())
-        .with_context(|| format!("appending to {}", path.display()))?;
+        .map_err(NoteError::file("appending to", path, ""))?;
     f.sync_all()
-        .with_context(|| format!("syncing appended chunk in {}", path.display()))?;
+        .map_err(NoteError::file("syncing appended chunk in", path, ""))?;
     Ok(())
 }
 
-/// Sync a note just created by `vagus add-note` and its parent directory. The file sync makes the initial
-/// `State: transcribing` body durable; the directory sync makes the new name durable. Call this once before
-/// publishing the path to the queue or appending the first transcript chunk.
+// Call before the path reaches the queue: the directory sync is what makes the new name durable.
 pub fn sync_created(path: &Path) -> Result<()> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("opening newly-created note {}", path.display()))?;
+    let file = std::fs::File::open(path).map_err(NoteError::file(
+        "opening newly-created note",
+        path,
+        "",
+    ))?;
     file.sync_all()
-        .with_context(|| format!("syncing newly-created note {}", path.display()))?;
+        .map_err(NoteError::file("syncing newly-created note", path, ""))?;
     if let Some(parent) = path.parent() {
-        let dir = std::fs::File::open(parent)
-            .with_context(|| format!("opening note directory {}", parent.display()))?;
+        let dir = std::fs::File::open(parent).map_err(NoteError::file(
+            "opening note directory",
+            parent,
+            "",
+        ))?;
         dir.sync_all()
-            .with_context(|| format!("syncing note directory {}", parent.display()))?;
+            .map_err(NoteError::file("syncing note directory", parent, ""))?;
     }
     Ok(())
 }
 
-/// Flip the state line to [`STATE_TRANSCRIBED`] in place: seek to the line and overwrite exactly its
-/// bytes (same width — no rename, no truncation; the inode survives). Idempotent.
+// Overwrites in place, because a rename or truncation would break a `tail -f` follower.
 pub fn flip_state(path: &Path) -> Result<()> {
     const _: () = assert!(STATE_TRANSCRIBING.len() == STATE_TRANSCRIBED.len());
     let off = state_line_offset_in_file(path)?
-        .with_context(|| format!("{} has no state line to flip", path.display()))?;
+        .ok_or_else(|| NoteError::NoStateLine(path.to_path_buf()))?;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .open(path)
-        .with_context(|| format!("opening {} to flip its state line", path.display()))?;
+        .map_err(NoteError::file("opening", path, " to flip its state line"))?;
     f.seek(SeekFrom::Start(off))?;
     f.write_all(STATE_TRANSCRIBED.as_bytes())?;
     f.sync_all()
-        .with_context(|| format!("syncing state line in {}", path.display()))?;
+        .map_err(NoteError::file("syncing state line in", path, ""))?;
     Ok(())
 }
 
-/// Replace everything from the state line onward with `new_body` (which carries its own state line),
-/// keeping the frontmatter + title prefix. Used when the batch path supersedes a partial live note —
-/// truncate + write on the same file, never a rename, so the inode survives. (A follower may see the
-/// file shrink here; the strict no-shrink guarantee only covers the mid-stream [`flip_state`].)
+// Truncates the same file rather than renaming, so a follower keeps its inode.
 pub fn rewrite_body(path: &Path, new_body: &str) -> Result<()> {
     rewrite_body_inner(path, new_body, None)
 }
 
-/// Replace the body and upsert the Corti-owned provenance field in the same bounded-prefix, same-inode
-/// rewrite. A partial live note that falls back to batch must never retain stale `mode: live` metadata over
-/// its canonical batch transcript. Provenance is written into the prefix before the final body bytes.
+// A live note that falls back to batch must not keep `mode: live` over its batch transcript.
 pub fn rewrite_body_with_provenance(
     path: &Path,
     new_body: &str,
@@ -156,62 +121,72 @@ fn rewrite_body_inner(
     new_body: &str,
     provenance: Option<&TranscriptProvenance>,
 ) -> Result<()> {
-    // Scan with a reusable line buffer: final live notes can be arbitrarily long, but their state line is
-    // near the top and a state flip/body rewrite must not clone the whole transcript into RAM.
+    // A live note can be arbitrarily long, so the scan holds one line rather than the whole
+    // transcript.
     let keep = match state_line_offset_in_file(path)? {
         Some(offset) => offset,
-        // The fallback only covers a hand-edited note (the title heading is lost — acceptable for repair).
+        // Only a hand-edited note has no state line; losing its title heading is acceptable in a
+        // repair.
         None => frontmatter_end_in_file(path)?,
     };
-    ensure!(
-        keep <= MAX_PREFIX_BYTES as u64,
-        "refusing to retain an unexpectedly large note prefix ({keep} bytes) while rewriting {}",
-        path.display()
-    );
+    if keep > MAX_PREFIX_BYTES as u64 {
+        return Err(NoteError::PrefixTooLarge {
+            bytes: keep,
+            path: path.to_path_buf(),
+        });
+    }
     let mut prefix = Vec::with_capacity(keep as usize);
     std::fs::File::open(path)?
         .take(keep)
         .read_to_end(&mut prefix)
-        .with_context(|| format!("reading prefix of {} to rewrite its body", path.display()))?;
+        .map_err(NoteError::file(
+            "reading prefix of",
+            path,
+            " to rewrite its body",
+        ))?;
     if let Some(provenance) = provenance {
-        prefix = upsert_provenance(&prefix, provenance)
-            .with_context(|| format!("updating transcript provenance in {}", path.display()))?;
-        ensure!(
-            prefix.len() <= MAX_PREFIX_BYTES,
-            "refusing an unexpectedly large note prefix ({} bytes) after adding provenance to {}",
-            prefix.len(),
-            path.display()
-        );
+        prefix = upsert_provenance(&prefix, provenance).map_err(|source| {
+            NoteError::UpdateProvenance {
+                path: path.to_path_buf(),
+                source: Box::new(source),
+            }
+        })?;
+        if prefix.len() > MAX_PREFIX_BYTES {
+            return Err(NoteError::PrefixTooLargeWithProvenance {
+                bytes: prefix.len(),
+                path: path.to_path_buf(),
+            });
+        }
     }
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .truncate(true)
         .open(path)
-        .with_context(|| format!("opening {} to rewrite its body", path.display()))?;
+        .map_err(NoteError::file("opening", path, " to rewrite its body"))?;
     f.write_all(&prefix)?;
     f.write_all(new_body.as_bytes())?;
     f.sync_all()
-        .with_context(|| format!("syncing rewritten body in {}", path.display()))?;
+        .map_err(NoteError::file("syncing rewritten body in", path, ""))?;
     Ok(())
 }
 
-/// Read through the closing frontmatter delimiter only. `Take` bounds even a malformed, newline-free
-/// prefix; unlike a state-line search, this can never walk the recording's growing transcript body.
+// `take` bounds even a malformed prefix with no newline.
 fn bounded_frontmatter_prefix(file: &mut std::fs::File) -> Result<Vec<u8>> {
     let mut reader = BufReader::new(file.take(MAX_PREFIX_BYTES as u64));
     let mut prefix = Vec::with_capacity(MAX_PREFIX_BYTES);
     let mut first = true;
     loop {
         let start = prefix.len();
-        ensure!(
-            reader.read_until(b'\n', &mut prefix)? != 0,
-            "current-note frontmatter is missing, unterminated or exceeds the prefix limit"
-        );
+        if reader.read_until(b'\n', &mut prefix)? == 0 {
+            return Err(NoteError::FrontmatterUnbounded);
+        }
         let line = &prefix[start..];
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if first {
-            ensure!(line == b"---", "current-note frontmatter is missing");
+            if line != b"---" {
+                return Err(NoteError::FrontmatterMissing);
+            }
             first = false;
         } else if line == b"---" {
             return Ok(prefix);
@@ -251,35 +226,36 @@ fn refresh_provenance_with_io(
         .read(true)
         .write(true)
         .open(path)
-        .context("opening current note for provenance refresh")?;
+        .map_err(NoteError::refresh(
+            "opening current note for provenance refresh",
+        ))?;
     let old_len = file
         .metadata()
-        .context("reading current-note length")?
+        .map_err(NoteError::refresh("reading current-note length"))?
         .len();
     let prefix = bounded_frontmatter_prefix(&mut file)
-        .context("validating current-note prefix before provenance refresh")?;
+        .map_err(|source| NoteError::ValidatePrefix(Box::new(source)))?;
     let replacement = upsert_provenance(&prefix, provenance)
-        .map_err(|_| anyhow::anyhow!("invalid_current_note_provenance_prefix"))?;
-    ensure!(
-        replacement.len() <= MAX_PREFIX_BYTES,
-        "current-note provenance exceeds the prefix limit"
-    );
-    let old_prefix = u64::try_from(prefix.len()).context("current-note prefix length overflow")?;
-    let new_prefix =
-        u64::try_from(replacement.len()).context("current-note prefix length overflow")?;
+        .map_err(|source| NoteError::InvalidProvenancePrefix(Box::new(source)))?;
+    if replacement.len() > MAX_PREFIX_BYTES {
+        return Err(NoteError::RefreshedPrefixTooLarge);
+    }
+    let old_prefix = u64::try_from(prefix.len()).map_err(NoteError::PrefixLength)?;
+    let new_prefix = u64::try_from(replacement.len()).map_err(NoteError::PrefixLength)?;
     let body_len = old_len
         .checked_sub(old_prefix)
-        .context("current-note prefix exceeds its file length")?;
+        .ok_or(NoteError::Arithmetic(
+            "current-note prefix exceeds its file length",
+        ))?;
     let new_len = new_prefix
         .checked_add(body_len)
-        .context("current-note length overflow")?;
+        .ok_or(NoteError::Arithmetic("current-note length overflow"))?;
     if replacement == prefix {
         return Ok(());
     }
 
-    // Every validation and final-length calculation above completes before the first write. Moving
-    // backwards on growth and forwards on shrinkage prevents an overlapping write from consuming bytes
-    // that a later chunk still needs. Only this fixed buffer ever contains body bytes.
+    // Everything above validates before the first write; growth moves backwards and shrinkage
+    // forwards so no write overtakes bytes still to be read.
     let mut buffer = [0_u8; BODY_MOVE_BYTES];
     if new_prefix > old_prefix {
         let mut remaining = body_len;
@@ -310,17 +286,18 @@ fn refresh_provenance_with_io(
             )?;
             copied = copied
                 .checked_add(chunk_len)
-                .context("current-note body offset overflow")?;
+                .ok_or(NoteError::Arithmetic("current-note body offset overflow"))?;
         }
     }
     file.seek(SeekFrom::Start(0))?;
     io.before_write()?;
     file.write_all(&replacement)
-        .context("writing current-note provenance prefix")?;
+        .map_err(NoteError::refresh("writing current-note provenance prefix"))?;
     file.set_len(new_len)
-        .context("setting refreshed current-note length")?;
-    file.sync_all()
-        .context("syncing current-note provenance refresh")
+        .map_err(NoteError::refresh("setting refreshed current-note length"))?;
+    file.sync_all().map_err(NoteError::refresh(
+        "syncing current-note provenance refresh",
+    ))
 }
 
 fn move_body_chunk(
@@ -333,24 +310,24 @@ fn move_body_chunk(
 ) -> Result<()> {
     let source = old_prefix
         .checked_add(offset)
-        .context("current-note source offset overflow")?;
+        .ok_or(NoteError::Arithmetic("current-note source offset overflow"))?;
     let target = new_prefix
         .checked_add(offset)
-        .context("current-note target offset overflow")?;
+        .ok_or(NoteError::Arithmetic("current-note target offset overflow"))?;
     file.seek(SeekFrom::Start(source))?;
-    file.read_exact(buffer)
-        .context("reading current-note body during provenance refresh")?;
+    file.read_exact(buffer).map_err(NoteError::refresh(
+        "reading current-note body during provenance refresh",
+    ))?;
     file.seek(SeekFrom::Start(target))?;
     io.before_write()?;
-    file.write_all(buffer)
-        .context("moving current-note body during provenance refresh")
+    file.write_all(buffer).map_err(NoteError::refresh(
+        "moving current-note body during provenance refresh",
+    ))
 }
 
-/// Replace or insert the top-level `corti:` field in a bounded note prefix. Current Vagus writes the value
-/// on one JSON-flow line; the indented-line removal also handles a user reformatting that object as block
-/// YAML before a fallback rewrite.
+// A user may have reformatted the value as block YAML, so its indented lines go too.
 fn upsert_provenance(prefix: &[u8], provenance: &TranscriptProvenance) -> Result<Vec<u8>> {
-    let text = std::str::from_utf8(prefix).context("note prefix is not UTF-8")?;
+    let text = std::str::from_utf8(prefix).map_err(NoteError::PrefixEncoding)?;
     let lines: Vec<(usize, usize, &str)> = text
         .split_inclusive('\n')
         .scan(0usize, |offset, line| {
@@ -359,26 +336,25 @@ fn upsert_provenance(prefix: &[u8], provenance: &TranscriptProvenance) -> Result
             Some((start, *offset, line))
         })
         .collect();
-    ensure!(
-        lines
-            .first()
-            .is_some_and(|(_, _, line)| line.trim_end_matches(['\r', '\n']) == "---"),
-        "note has no leading YAML frontmatter"
-    );
+    if !lines
+        .first()
+        .is_some_and(|(_, _, line)| line.trim_end_matches(['\r', '\n']) == "---")
+    {
+        return Err(NoteError::NoLeadingFrontmatter);
+    }
     let close = lines
         .iter()
         .enumerate()
         .skip(1)
         .find(|(_, (_, _, line))| line.trim_end_matches(['\r', '\n']) == "---")
         .map(|(index, _)| index)
-        .context("note has unterminated YAML frontmatter")?;
-    // Preflight without allocating the serialized value. The subsequent string and rewritten prefix
-    // are each at most 64 KiB, even if a caller supplies an oversized configuration object.
+        .ok_or(NoteError::UnterminatedFrontmatter)?;
+    // Sized before allocating, because a caller can supply an oversized configuration.
     serde_json::to_writer(&mut PrefixSizeLimit(8), provenance)
-        .context("transcript provenance exceeds the prefix limit")?;
+        .map_err(|error| NoteError::ProvenanceTooLarge(Some(error)))?;
     let replacement = provenance
         .frontmatter_line()
-        .context("serializing transcript provenance")?;
+        .map_err(NoteError::Serialize)?;
 
     let existing = lines[..close]
         .iter()
@@ -403,11 +379,10 @@ fn upsert_provenance(prefix: &[u8], provenance: &TranscriptProvenance) -> Result
         .len()
         .checked_sub(end - start)
         .and_then(|retained| retained.checked_add(replacement.len()))
-        .context("note prefix length overflow")?;
-    ensure!(
-        output_len <= MAX_PREFIX_BYTES,
-        "transcript provenance exceeds the prefix limit"
-    );
+        .ok_or(NoteError::Arithmetic("note prefix length overflow"))?;
+    if output_len > MAX_PREFIX_BYTES {
+        return Err(NoteError::ProvenanceTooLarge(None));
+    }
     let mut out = Vec::with_capacity(output_len);
     out.extend_from_slice(&prefix[..start]);
     out.extend_from_slice(replacement.as_bytes());
@@ -432,18 +407,22 @@ impl Write for PrefixSizeLimit {
     }
 }
 
-/// Streaming state-line scanner. It retains one line rather than the complete, growing note.
 fn state_line_offset_in_file(path: &Path) -> Result<Option<u64>> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("opening {} to find its state line", path.display()))?;
+    let file = std::fs::File::open(path).map_err(NoteError::file(
+        "opening",
+        path,
+        " to find its state line",
+    ))?;
     let mut reader = BufReader::new(file);
     let mut line = String::new();
     let mut offset = 0u64;
     loop {
         line.clear();
-        let bytes = reader
-            .read_line(&mut line)
-            .with_context(|| format!("reading {} to find its state line", path.display()))?;
+        let bytes = reader.read_line(&mut line).map_err(NoteError::file(
+            "reading",
+            path,
+            " to find its state line",
+        ))?;
         if bytes == 0 {
             return Ok(None);
         }
@@ -455,11 +434,12 @@ fn state_line_offset_in_file(path: &Path) -> Result<Option<u64>> {
     }
 }
 
-/// Byte offset immediately after a leading YAML frontmatter block, without reading the body. Zero when the
-/// first line is not `---` or the block is unterminated.
 fn frontmatter_end_in_file(path: &Path) -> Result<u64> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("opening {} to find its frontmatter", path.display()))?;
+    let file = std::fs::File::open(path).map_err(NoteError::file(
+        "opening",
+        path,
+        " to find its frontmatter",
+    ))?;
     let mut reader = BufReader::new(file);
     let mut line = String::new();
     let mut offset = 0u64;
@@ -480,7 +460,6 @@ fn frontmatter_end_in_file(path: &Path) -> Result<u64> {
     }
 }
 
-/// Byte offset of the first line that is exactly a state line (either form). `None` if absent.
 #[cfg(test)]
 fn state_line_offset(content: &str) -> Option<usize> {
     let mut off = 0usize;
@@ -498,20 +477,19 @@ fn state_line_offset(content: &str) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::provenance::GenerationMode;
+    use corti_core::ErrorChain;
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
 
     fn test_note(name: &str, content: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("corti-note-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("note.md");
         std::fs::write(&p, content).unwrap();
         p
     }
 
-    /// A live note exactly as vagus + corti produce it: frontmatter, title heading, then the
-    /// corti-authored body starting with the state line.
     fn live_note_content() -> String {
         format!(
             "---\ncreated: 2026-07-08T10:00\nstatus: inbox\nsource: Zoom · 2026-07-08 10:00\n---\n\n\
@@ -524,7 +502,6 @@ mod tests {
     #[test]
     fn state_lines_have_equal_byte_width() {
         assert_eq!(STATE_TRANSCRIBING.len(), STATE_TRANSCRIBED.len());
-        // The padding is exactly one trailing space — the contract inbox agents match on.
         assert_eq!(STATE_TRANSCRIBED, "State: transcribed ");
     }
 
@@ -535,7 +512,7 @@ mod tests {
         append(&p, "**[00:03] Them:** hi\n\n").unwrap();
         let got = std::fs::read_to_string(&p).unwrap();
         assert!(got.ends_with("**[00:00] Me:** hello\n\n**[00:03] Them:** hi\n\n"));
-        assert!(got.starts_with("---\n")); // prefix untouched
+        assert!(got.starts_with("---\n"));
     }
 
     #[test]
@@ -560,9 +537,7 @@ mod tests {
         );
         assert!(after.contains(&format!("\n{STATE_TRANSCRIBED}\n")));
         assert!(!after.contains(STATE_TRANSCRIBING));
-        // Everything except the flipped line is byte-identical.
         assert_eq!(before.replace(STATE_TRANSCRIBING, STATE_TRANSCRIBED), after);
-        // Idempotent.
         flip_state(&p).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), after);
     }
@@ -570,8 +545,7 @@ mod tests {
     #[test]
     fn state_operations_do_not_read_the_growing_transcript_tail() {
         let p = test_note("bounded-state-scan", &live_note_content());
-        // Invalid UTF-8 after the state line proves flip/rewrite stop at the bounded prefix; the old
-        // read_to_string implementation failed here and allocated in proportion to the whole note.
+        // Invalid UTF-8 after the state line proves that flip and rewrite never read the body.
         let mut append = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
         append.write_all(&[0xff; 4096]).unwrap();
         flip_state(&p).unwrap();
@@ -651,7 +625,6 @@ mod tests {
         assert!(grown.len() as u64 > original_len);
         assert_eq!(body_bytes(&path), original_body);
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
-        // An identical replacement does not move the body or change any byte.
         current.refresh_provenance(&large).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), grown);
 
@@ -720,8 +693,6 @@ mod tests {
             let inode = std::fs::metadata(&path).unwrap().ino();
             let current = CurrentNote::from_returned_path(path.clone()).unwrap();
             let error = current.refresh_provenance(&provenance).unwrap_err();
-            // No content-bearing logging API is called by refresh. These are the only diagnostics its
-            // caller can log, and neither reveals the private prefix/body sentinel.
             for diagnostic in [format!("{error:#}"), format!("{current:?}")] {
                 assert!(!diagnostic.contains("SYNTHETIC_PREFIX_SENTINEL"));
                 assert!(!diagnostic.contains("SYNTHETIC_BODY_SENTINEL"));
@@ -762,15 +733,14 @@ mod tests {
             writes_before_failure: Some(1),
         };
         let error = refresh_provenance_with_io(&path, &provenance, &mut io).unwrap_err();
-        assert!(format!("{error:#}").contains("injected current-note write failure"));
-        assert!(!format!("{error:#}").contains("SYNTHETIC_BODY_SENTINEL"));
+        let report = ErrorChain(&error).to_string();
+        assert!(report.contains("injected current-note write failure"));
+        assert!(!report.contains("SYNTHETIC_BODY_SENTINEL"));
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
         assert_eq!(
             std::fs::read(&authority).unwrap(),
             b"synthetic durable quality authority"
         );
-        // A partial move is intentionally not claimed atomic. The existing canonical fallback rewrite
-        // repairs this owned note using its separately durable transcript/quality authority.
         let recovered = "State: transcribed \n\nSynthetic recovered transcript.\n";
         CurrentNote::from_returned_path(path.clone())
             .unwrap()
@@ -825,7 +795,6 @@ mod tests {
         assert!(current.refresh_provenance(&provenance).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
 
-        // Mirror the app's explicitly labelled display budget, without changing the complete authority.
         let mut projection = full.clone();
         while serde_json::to_vec(&projection).unwrap().len() > 48 * 1024 {
             let span = projection.spans.pop().unwrap();
@@ -942,7 +911,6 @@ mod tests {
         let content = live_note_content();
         let off = state_line_offset(&content).unwrap();
         assert!(content[off..].starts_with(STATE_TRANSCRIBING));
-        // A transcript line merely mentioning the phrase is not a state line.
         assert!(state_line_offset("**[00:00] Me:** State: transcribing sounds odd\n").is_none());
     }
 }

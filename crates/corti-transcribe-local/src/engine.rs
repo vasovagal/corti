@@ -1,17 +1,10 @@
-//! The sherpa-onnx (ONNX Runtime) pipeline: build the Parakeet recognizer, Silero VAD and pyannote
-//! diarizer, then turn a mono 16 kHz channel into timestamped [`Word`]s (VAD-chunked ASR) or far-end
-//! speaker turns (diarization).
-//!
-//! Sample-rate handling (verified against the crate): the **ASR** feature extractor resamples internally,
-//! but **VAD and diarization do not** — so we resample each channel to 16 kHz once (via sherpa's
-//! `LinearResampler`, a quality windowed-sinc) and feed 16 kHz everywhere. VAD-chunking also sidesteps
-//! Parakeet's ~30 s offline clip limit and the empty-output bug on silence (#2258), since only speech
-//! regions reach the recognizer.
+// The recognizer resamples for itself, but the speech detector and the diarizer don't, so
+// everything is fed 16 kHz.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use crate::error::{LocalError, Result};
 use corti_transcribe::decode::{DecodeErrorCategory, RegionStatus};
 use corti_transcribe::segment::{SpeakerTurn, Word};
 use sherpa_onnx::{
@@ -26,19 +19,16 @@ use crate::live::LiveTranscriber;
 use crate::models::Models;
 use crate::resample::Resampler;
 
-/// All ONNX models run at 16 kHz mono.
 pub(crate) const TARGET_RATE: i32 = 16_000;
-/// ONNX Runtime execution provider. CPU is the only one corti ships — CoreML was measured slower and is
-/// impossible with the static onnxruntime lib we link (design/adr/0003, 2026-08-21 addendum).
+// CoreML measured slower, and the static ONNX Runtime linked here can't use it.
 const PROVIDER: &str = "cpu";
-/// Silero VAD window (samples at 16 kHz). 512 is the value Silero v4/v5 expect.
+// The window Silero v4 and v5 expect.
 pub(crate) const VAD_WINDOW: usize = 512;
-/// Cap a single speech segment so ASR stays under Parakeet's offline clip limit (~30 s).
+// Parakeet accepts about 30 seconds at most.
 const MAX_SPEECH_SECONDS: f32 = 20.0;
 
-/// Sherpa may retain the maximum speech region plus the configured trailing silence and another pair of VAD
-/// windows before it closes the region. Provision that complete lifecycle instead of the exact 320,000
-/// speech samples, which forced sherpa's internal vector to grow at the normal 20-second boundary.
+// Native keeps the trailing silence and two more windows before it closes a region, so a buffer of
+// exactly the maximum speech had to grow.
 fn vad_buffer_seconds(min_silence: f32) -> f32 {
     let trailing = if min_silence.is_finite() {
         min_silence.max(0.0)
@@ -48,25 +38,21 @@ fn vad_buffer_seconds(min_silence: f32) -> f32 {
     MAX_SPEECH_SECONDS + trailing + (2 * VAD_WINDOW) as f32 / TARGET_RATE as f32
 }
 
-/// Resample a mono channel to 16 kHz (no-op if already there), using the same fixed source packets and
-/// final flush as live transcription. Native filter settings are unchanged; packet-edge rounding is
-/// deliberately canonical rather than preserving the old one-shot call's low sample bits.
+// Uses the same packets and flush as live transcription, so both give the same samples.
 pub fn resample_to_16k(samples: &[f32], from_hz: i32) -> Result<Vec<f32>> {
     if from_hz == TARGET_RATE || samples.is_empty() {
         return Ok(samples.to_vec());
     }
-    let mut resampler = Resampler::new(from_hz)
-        .with_context(|| format!("creating resampler {from_hz} → {TARGET_RATE} Hz"))?;
+    let mut resampler = Resampler::new(from_hz).ok_or(LocalError::Resampler {
+        from_hz,
+        to_hz: TARGET_RATE,
+    })?;
     let mut output = resampler.push(samples);
     output.extend(resampler.finish());
     Ok(output)
 }
 
-/// Build the Parakeet-TDT offline recognizer.
-///
-/// Decoding overrides are optional: `decoding = None` (and the other `None`s) leaves sherpa-onnx's defaults
-/// untouched (today's greedy path, byte-identical). `Some("modified_beam_search")` + `max_active_paths`
-/// enables beam search; `blank_penalty` tunes the transducer's blank bias.
+// `None` keeps the native defaults.
 pub fn build_recognizer(
     m: &Models,
     num_threads: i32,
@@ -94,8 +80,9 @@ pub fn build_recognizer(
         config.blank_penalty = b;
     }
     let started = std::time::Instant::now();
-    let rec = OfflineRecognizer::create(&config)
-        .context("failed to create the Parakeet recognizer (check model files)")?;
+    let rec = OfflineRecognizer::create(&config).ok_or(LocalError::Create(
+        "the Parakeet recognizer (check model files)",
+    ))?;
     tracing::info!(
         target: "corti::transcribe::local",
         model = "parakeet",
@@ -106,9 +93,7 @@ pub fn build_recognizer(
     Ok(rec)
 }
 
-/// Build a fresh Silero VAD (stateful — one per channel). `threshold` is the speech-probability cutoff and
-/// `min_silence` the trailing-silence (seconds) that closes a speech region; both default to Silero's
-/// values (0.5 / 0.25) at the [`crate::LocalConfig`] level so behaviour is unchanged unless tuned.
+// Stateful, so each channel needs its own.
 pub fn build_vad(m: &Models, threshold: f32, min_silence: f32) -> Result<VoiceActivityDetector> {
     let silero = SileroVadModelConfig {
         model: Some(path_str(&m.vad)),
@@ -126,10 +111,9 @@ pub fn build_vad(m: &Models, threshold: f32, min_silence: f32) -> Result<VoiceAc
         provider: Some(PROVIDER.to_string()),
         debug: false,
     };
-    // Include closure slack so an ordinary maximum-length region never triggers sherpa's growth warning.
     let started = std::time::Instant::now();
     let vad = VoiceActivityDetector::create(&config, vad_buffer_seconds(min_silence))
-        .context("failed to create the Silero VAD (check model file)")?;
+        .ok_or(LocalError::Create("the Silero VAD (check model file)"))?;
     tracing::info!(
         target: "corti::transcribe::local",
         model = "silero_vad",
@@ -140,10 +124,7 @@ pub fn build_vad(m: &Models, threshold: f32, min_silence: f32) -> Result<VoiceAc
     Ok(vad)
 }
 
-/// Build the pyannote-segmentation + speaker-embedding diarizer (for splitting the far-end channel). The
-/// embedding model is whichever English model `m.embedding` resolved to (see `models::EMBEDDING_IDS`).
-/// `threshold` is the clustering cutoff that estimates the speaker count — higher merges more (fewer
-/// speakers), lower splits more; tunable via `CORTI_LOCAL_DIARIZE_THRESHOLD` to address over-clustering (#18).
+// A higher threshold merges more and gives fewer speakers.
 pub fn build_diarizer(
     m: &Models,
     num_threads: i32,
@@ -167,8 +148,7 @@ pub fn build_diarizer(
             debug: false,
             provider: Some(PROVIDER.to_string()),
         },
-        // `num_clusters < 0` (default) estimates the far-end speaker count via the clustering `threshold`;
-        // a value `> 0` pins a known count.
+        // Negative estimates the count from the threshold.
         clustering: FastClusteringConfig {
             num_clusters,
             threshold,
@@ -177,8 +157,9 @@ pub fn build_diarizer(
         min_duration_off,
     };
     let started = std::time::Instant::now();
-    let diar = OfflineSpeakerDiarization::create(&config)
-        .context("failed to create speaker diarization (check segmentation/embedding models)")?;
+    let diar = OfflineSpeakerDiarization::create(&config).ok_or(LocalError::Create(
+        "speaker diarization (check segmentation/embedding models)",
+    ))?;
     tracing::info!(
         target: "corti::transcribe::local",
         model = "diarizer",
@@ -189,13 +170,7 @@ pub fn build_diarizer(
     Ok(diar)
 }
 
-/// Transcribe one 16 kHz mono channel by driving the shared live engine over the whole buffer: push it in a
-/// single shot, then flush. Batch and live share exactly one decode path ([`LiveTranscriber`]) — the only
-/// difference is that batch feeds the entire already-resampled channel at once. Both callers use the same
-/// source-packet resampler and VAD window sequence. `vad` is consumed
-/// (one stateful VAD per channel); `rec` is shared across both channels via the `Arc`.
-///
-/// [`LiveTranscriber`]: crate::LiveTranscriber
+// The live engine over the whole buffer, so batch and live share one decode path.
 #[cfg(test)]
 pub fn transcribe_channel(
     rec: Arc<crate::Asr>,
@@ -203,7 +178,7 @@ pub fn transcribe_channel(
     samples_16k: &[f32],
 ) -> Vec<Word> {
     let mut live = LiveTranscriber::from_pinned_vad(rec, vad);
-    // The channel is already at 16 kHz (the caller resampled), so `push` does no resampling.
+    // Already 16 kHz, so this doesn't resample.
     live.push(samples_16k, TARGET_RATE as u32);
     live.finish()
 }
@@ -222,7 +197,6 @@ pub(crate) fn transcribe_resampled_channel(
     (words, live.take_decode_report(), complete)
 }
 
-/// Run far-end diarization on a 16 kHz mono channel → time-ordered speaker turns labelled `Them N`.
 pub fn diarize_channel(diar: &OfflineSpeakerDiarization, samples_16k: &[f32]) -> Vec<SpeakerTurn> {
     let Some(result) = diar.process(samples_16k) else {
         return Vec::new();
@@ -238,7 +212,6 @@ pub fn diarize_channel(diar: &OfflineSpeakerDiarization, samples_16k: &[f32]) ->
         .collect()
 }
 
-/// Decode one VAD speech region and lift its token timestamps to absolute time.
 pub(crate) fn asr_segment(
     rec: &OfflineRecognizer,
     samples_16k: &[f32],
@@ -289,11 +262,7 @@ fn sherpa_result(
     }
 }
 
-/// Reassemble Parakeet sentencepiece tokens into whole [`Word`]s. A new word starts at a token prefixed
-/// with the sentencepiece word-boundary marker `▁` (U+2581), or the leading ASCII space sherpa uses after
-/// normalizing that marker. Token timestamps
-/// (relative to the segment) are shifted by `offset_sec`; a word's end is the last token's start + its
-/// duration. Pure (no sherpa types) so it is unit-tested directly.
+// A word starts at `▁` or at the leading space sherpa puts in its place.
 pub fn tokens_to_words(
     tokens: &[String],
     timestamps: Option<&[f32]>,
@@ -324,7 +293,7 @@ pub fn tokens_to_words(
             w.text.push_str(&piece);
             w.end = end;
         } else {
-            // First token has no boundary marker — start a word anyway.
+            // The first token may have no marker.
             cur = Some(Word {
                 start,
                 end,
@@ -404,12 +373,8 @@ mod tests {
         );
     }
 
-    /// Proves sherpa-onnx loads **every** selectable English embedding model through the same diarizer —
-    /// i.e. the framework (NeMo / WeSpeaker / 3D-Speaker) is auto-detected from the `.onnx`, with no
-    /// per-model wiring. Ignored: needs the real segmentation + embedding files on disk. Run it with a model
-    /// dir that holds `sherpa-onnx-pyannote-segmentation-3-0/model.onnx` + the embedding `.onnx` files:
-    ///   CORTI_VERIFY_MODEL_DIR=/path/to/models \
-    ///     cargo test -p corti-transcribe-local build_diarizer_loads_every_embedding -- --ignored --nocapture
+    // Needs a model directory in `CORTI_VERIFY_MODEL_DIR` holding the segmentation and embedding
+    // models.
     #[test]
     #[ignore = "needs the real ONNX model files; set CORTI_VERIFY_MODEL_DIR"]
     fn build_diarizer_loads_every_embedding() {
@@ -435,7 +400,6 @@ mod tests {
                 "missing {id} embedding at {}",
                 embedding.display()
             );
-            // build_diarizer only reads `segmentation` + `embedding`; the rest can be empty.
             let m = Models {
                 parakeet_encoder: PathBuf::new(),
                 parakeet_decoder: PathBuf::new(),
@@ -458,7 +422,6 @@ mod tests {
 
     #[test]
     fn reassembles_sentencepiece_subwords_into_words() {
-        // "▁Hello ▁world" split into subwords: ▁Hel, lo, ▁wor, ld
         let tokens = toks(&["\u{2581}Hel", "lo", "\u{2581}wor", "ld"]);
         let timestamps = [0.0f32, 0.1, 0.5, 0.6];
         let durations = [0.1f32, 0.1, 0.1, 0.2];
@@ -466,10 +429,10 @@ mod tests {
         assert_eq!(words.len(), 2);
         assert_eq!(words[0].text, "Hello");
         assert_eq!(words[0].start, 0.0);
-        assert!((words[0].end - 0.2).abs() < 1e-6); // 0.1 + 0.1
+        assert!((words[0].end - 0.2).abs() < 1e-6);
         assert_eq!(words[1].text, "world");
         assert!((words[1].start - 0.5).abs() < 1e-6);
-        assert!((words[1].end - 0.8).abs() < 1e-6); // 0.6 + 0.2
+        assert!((words[1].end - 0.8).abs() < 1e-6);
     }
 
     #[test]
@@ -512,8 +475,7 @@ mod tests {
                     text: "Hi".into(),
                 },
                 Word {
-                    // Preserve the existing standalone-marker rule: the last empty boundary supplies
-                    // the start, and subsequent subwords/punctuation supply the end.
+                    // The last empty marker gives the start and the following pieces give the end.
                     start: 5.25,
                     end: 5.625,
                     text: "there!".into(),

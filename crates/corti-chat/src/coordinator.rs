@@ -1,17 +1,6 @@
-//! Managed hosted post-processing control and coordination.
-//!
-//! This module is deliberately an app-owned boundary rather than production wiring. It owns monotonic
-//! request fences, lane scheduling, cancellation, exact-cache ordering, Vertex catch-up, and the encrypted
-//! store journal protocol. Provider execution, credential resolution, the encrypted SQLite implementation,
-//! and call-site integration are injected. In particular, no type in this module discovers ambient
-//! credentials or opens a network connection.
-//!
-//! Content-bearing request/result types intentionally implement neither `Serialize` nor content-revealing
-//! `Debug`. DTOs that can cross the Tauri/event boundary contain only fixed state, typed identifiers,
-//! normalized accounting, and sanitized error codes.
+// Never discovers ambient credentials or opens a connection: both are injected.
 
-// Production call sites land in a later integration slice. Keeping this module compiled now lets its pure,
-// injected state machines be tested without weakening the capture/ASR hot paths.
+// Some call sites land in a later slice.
 #![allow(dead_code)]
 
 use std::{
@@ -57,23 +46,18 @@ pub const MAX_VISIBLE_AD_HOC_EXCHANGES: usize = 20;
 pub const MAX_VISIBLE_ASSISTANT_BYTES: usize = 256 * 1024;
 pub const MAX_QUESTION_TEXT_BYTES: usize = 32 * 1024;
 pub const LIVE_DEBOUNCE_MICROS: u64 = 150_000;
-/// Default first-text deadline for a Live call, measured from the response headers. Raw text is already
-/// visible, so this bounds wasted work rather than perceived latency; thinking models need the headroom.
+// Raw text is already on screen, so this bounds wasted work rather than waiting; thinking models
+// need the room.
 pub const LIVE_FIRST_TEXT_DEADLINE_MICROS: u64 = 8_000_000;
-/// Default terminal deadline for a Live call from dispatch.
 pub const LIVE_TERMINAL_DEADLINE_MICROS: u64 = 20_000_000;
-/// Default terminal deadline for a question call from enqueue.
 pub const QUESTION_DEADLINE_MICROS: u64 = 45_000_000;
 pub const FINAL_PROMOTION_MICROS: u64 = 2_000_000;
-/// A queued Live call may wait behind the in-flight one for this many terminal deadlines before it is
-/// expired unsent; the deadline is reset to one terminal deadline at dispatch.
+// The deadline is reset to one terminal deadline at dispatch.
 pub const LIVE_QUEUED_DEADLINE_MULTIPLIER: u64 = 3;
 
-/// Per-lane timing the app configures from hosted preferences. Defaults are the constants above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaneDeadlines {
-    /// Coordinator-side debounce before a Live call becomes eligible. The app passes `0` when its own
-    /// batcher already owns quiet-period timing, so the two never stack.
+    // Zero when the app's own batcher already waits for quiet, so the two never stack.
     pub live_debounce_micros: u64,
     pub live_first_text_micros: u64,
     pub live_terminal_micros: u64,
@@ -90,19 +74,11 @@ impl Default for LaneDeadlines {
         }
     }
 }
-/// Subscription calls that may be active at once (each subscription is itself single-flight). The
-/// per-provider cap still applies, so with one provider this is Live plus one question in practice.
 pub const MAX_SUBSCRIPTION_CALLS: usize = 2;
-/// How much raw streamed output is kept per running question call for partial-answer display.
 const MAX_PARTIAL_STREAM_BYTES: usize = 64 * 1024;
-/// How long a subscription waits after its submission was refused before it is offered again.
 pub const SUBSCRIPTION_RETRY_MICROS: u64 = 5_000_000;
 const MAX_COORDINATOR_EVENTS: usize = 256;
 
-/// App clock used for monotonic scheduling and truthful tariff timestamps.
-///
-/// Tests inject a manually advanced implementation. The provider crate's clock is a supertrait so the same
-/// epoch drives the Vertex resolver and the coordinator without sleeping.
 pub trait CoordinatorClock: ProviderClock {
     fn unix_millis(&self) -> i64;
 }
@@ -191,8 +167,7 @@ impl Default for LaneControlDto {
     }
 }
 
-/// Complete secret-free runtime control projection. Credential presence is projected separately and no
-/// secret reference/value can be represented by this DTO.
+// Secret-free by contract: no credential value or reference can appear here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ControlSnapshotDto {
     pub process_epoch: ProcessEpoch,
@@ -261,14 +236,13 @@ pub enum ControlPatch {
         selection: LaneSelectionDto,
     },
     SetPinnedAuto(bool),
-    /// Non-secret provider scope (account alias/project/region) changed. It fences every lane because more
-    /// than one lane may select the same transport.
+    // Fences every lane, because more than one can use the same transport.
     ProviderScopeChanged,
     SteeringChanged,
     BankChanged,
-    /// Session-only steering never enters the persisted hosted document, but still fences the next request.
+    // Never persisted, but still fences the next request.
     SessionSteeringChanged,
-    /// Display-only changes deliberately do not alter any request generation.
+    // Must not advance any request generation.
     DisplayOnly,
 }
 
@@ -294,12 +268,12 @@ pub enum ControlError {
     ProviderUnavailable,
     #[error("the selected provider transport is blocked by policy")]
     ProviderBlocked,
-    #[error("persisting hosted controls failed")]
-    Persistence,
+    #[error("persisting hosted controls failed: {0}")]
+    Persistence(ErrorCode),
 }
 
 pub trait ControlPersistence: Send {
-    /// Persist only this secret-free projection. Implementations must durably replace the hosted document.
+    // Implementations must replace the hosted document durably.
     fn persist(&mut self, snapshot: &ControlSnapshotDto) -> Result<(), ErrorCode>;
 }
 
@@ -307,7 +281,7 @@ pub trait ControlPersistence: Send {
 pub enum PatchOutcome {
     Unchanged(ControlSnapshotDto),
     Applied(ControlSnapshotDto),
-    /// Disable is fail-safe: runtime is already off even though persistence failed.
+    // Already off at runtime even though saving that failed.
     DisabledForSession {
         snapshot: ControlSnapshotDto,
         error: ErrorCode,
@@ -390,8 +364,8 @@ impl PostprocessControl {
                     return Ok((next, CancellationScope::None));
                 }
                 next.pinned_auto_enabled = *enabled;
-                // Pinned automation is independent of explicit ad-hoc FIFO work. Fence it with the pinned
-                // question generation rather than invalidating the shared question-lane revision.
+                // Fence only the pinned question, or explicit questions in the same lane would be
+                // cancelled too.
                 bump(&mut next.pinned_question_revision)?;
                 if *enabled {
                     CancellationScope::None
@@ -469,7 +443,7 @@ fn bump(value: &mut u64) -> Result<(), ControlError> {
     Ok(())
 }
 
-/// Monotonic transcript watermark minted only by the coordinator after newly finalized rows arrive.
+// Minted only by the coordinator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct TranscriptWatermark {
     pub session_generation: u64,
@@ -491,8 +465,7 @@ impl TranscriptWatermark {
     }
 }
 
-/// A request plus encrypted-store metadata. Its debug representation delegates to the domain request, whose
-/// prompt and rows are redacted; this type deliberately has no serialization implementation.
+// Not serializable on purpose, and its debug output is redacted.
 pub struct RequestSubmission {
     pub recording_id: String,
     pub request: HostedRequest,
@@ -502,8 +475,8 @@ pub struct RequestSubmission {
     pub request_max_output_bytes: usize,
     pub catalog_max_output_bytes: usize,
     pub expected_context_truncated: bool,
-    /// A previous process durably reached ResultCached/Applied for this recording. The current
-    /// credential-bound key must recover that journal; a cache miss is not permission for new egress.
+    // An earlier process already produced this result, so a cache miss must never cause a second
+    // paid call.
     pub requires_final_recovery: bool,
 }
 
@@ -527,7 +500,10 @@ impl fmt::Debug for RequestSubmission {
 }
 
 impl RequestSubmission {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate fact of the request, and no caller holds them grouped"
+    )]
     pub fn new(
         recording_id: impl Into<String>,
         request: HostedRequest,
@@ -580,6 +556,8 @@ pub enum SubmitError {
     AdHocQueueFull,
     #[error("question text is empty or too large")]
     InvalidQuestion,
+    #[error("invalid question subscriptions")]
+    InvalidSubscriptions(#[source] crate::subscriptions::SubscriptionError),
     #[error("no such question subscription, or it is not runnable right now")]
     UnknownSubscription,
     #[error("invalid recording id")]
@@ -592,8 +570,7 @@ pub enum SubmitError {
     ProviderBlocked,
 }
 
-/// Trusted plaintext returned by the encrypted exact store. The coordinator revalidates it against the
-/// current immutable request before any application.
+// Must be revalidated against the current request before use.
 #[derive(Clone)]
 pub enum ExactLookup {
     Miss,
@@ -659,8 +636,7 @@ pub struct FinalRecoveryHit {
 pub enum FinalRecoveryLookup {
     None,
     Hit(Box<FinalRecoveryHit>),
-    /// A recoverable group exists for this recording, but the current credential-bound request key is not
-    /// one of its chunks. Repeating provider egress would no longer be crash recovery.
+    // Calling the provider again here would be a new paid request, not crash recovery.
     Mismatch,
 }
 
@@ -708,7 +684,7 @@ pub enum TerminalOutcomeDto {
     Timeout,
 }
 
-/// Content-free terminal telemetry suitable for the encrypted outbox and eventual queue import.
+// Content-free, because it is stored outside the encrypted payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalTelemetryDto {
     pub call_id: CallId,
@@ -733,14 +709,13 @@ pub struct TerminalTelemetryDto {
     pub usage: NormalizedUsage,
     pub cost: CostEstimate,
     pub latency: LatencyFields,
-    /// Wall time captured when the call entered the coordinator. Monotonic time remains the scheduling
-    /// authority, but durable history needs a process-independent UTC timestamp.
+    // For history only: scheduling always uses the monotonic clock.
     pub queued_at_unix_ms: i64,
     pub dispatched_at_unix_ms: Option<i64>,
     pub completed_at_unix_ms: i64,
 }
 
-/// Validated content remains private to app integration and the encrypted store. Debug output is redacted.
+// Never logged or shown through `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ValidatedOutput {
     Rewrite {
@@ -794,15 +769,14 @@ pub struct StoreCommit<'a> {
     pub request_key: RequestKey,
     pub lane: Lane,
     pub local_cache_mode: LocalCacheMode,
-    /// Raw typed provider output is persisted only inside the encrypted store and revalidated on every hit.
+    // Stays inside the encrypted store and is revalidated on every hit.
     pub cache_output: &'a ProviderOutput,
     pub output: &'a ValidatedOutput,
     pub final_boundary: Option<&'a FinalJournalBoundary>,
     pub telemetry: &'a TerminalTelemetryDto,
 }
 
-/// One-owner encrypted store boundary. Implementations must keep result/ledger/recovery content encrypted;
-/// only `TerminalTelemetryDto` is permitted in its plaintext outbox.
+// Only `TerminalTelemetryDto` may be stored unencrypted.
 pub trait EncryptedPostprocessStore: Send {
     fn lookup_exact(&mut self, key: RequestKey) -> Result<ExactLookup, ErrorCode>;
     fn evict_corrupt(&mut self, key: RequestKey) -> Result<(), ErrorCode>;
@@ -823,12 +797,12 @@ pub trait EncryptedPostprocessStore: Send {
         }
         Ok(())
     }
-    /// Persist the conservative ambiguous-dispatch state before a ticket may reach any egress transport.
+    // Durable before a ticket can reach any transport.
     fn mark_final_dispatched(&mut self, boundary: &FinalJournalBoundary) -> Result<(), ErrorCode>;
-    /// For final calls this must atomically persist encrypted output and move the journal to ResultCached.
+    // For a final call this commits the output and the journal state together.
     fn commit_validated(&mut self, commit: StoreCommit<'_>) -> Result<(), ErrorCode>;
     fn abandon_final(&mut self, boundary: &FinalJournalBoundary) -> Result<(), ErrorCode>;
-    /// Move an entire final chunk group in one durable transaction; partial group publication is forbidden.
+    // All or nothing: part of a group must never be published.
     fn mark_final_group_applied(
         &mut self,
         boundaries: &[FinalJournalBoundary],
@@ -857,8 +831,7 @@ pub trait EncryptedPostprocessStore: Send {
     fn record_terminal(&mut self, telemetry: &TerminalTelemetryDto) -> Result<(), ErrorCode>;
 }
 
-/// Injected, secret-free provider/auth/catalog directory. Implementations may communicate with dedicated
-/// auth/provider workers, but the coordinator never receives a key/token and never performs discovery.
+// The coordinator never receives a key or token through this.
 pub fn provider_support_catalog() -> Vec<ProviderDescriptor> {
     [
         corti_postprocess::KnownTransport::VertexDirect,
@@ -874,8 +847,8 @@ pub fn provider_support_catalog() -> Vec<ProviderDescriptor> {
 }
 
 pub trait ProviderAccess: Send + Sync {
-    /// Provider-owned dynamic scope. ChatGPT derives this from the account id inside its credential so a
-    /// crash can never pair a new credential with an old persisted cache fence.
+    // Derived by the provider from its own credential, so a crash can't pair a new credential with
+    // an old cache fence.
     fn connection_scope(
         &self,
         _provider: &ProviderId,
@@ -890,8 +863,7 @@ pub trait ProviderAccess: Send + Sync {
         transport: &TransportId,
     ) -> Option<ProviderDescriptor>;
     fn credential_state(&self, provider: &ProviderId, transport: &TransportId) -> CredentialState;
-    /// Resolve only in response to explicit refresh or selected queued work. The default is sufficient for
-    /// injected/direct providers whose projection lookup is already complete and non-networked.
+    // Only for an explicit refresh or selected queued work, never as background discovery.
     fn resolve_credential(
         &self,
         provider: &ProviderId,
@@ -899,8 +871,6 @@ pub trait ProviderAccess: Send + Sync {
     ) -> CredentialState {
         self.credential_state(provider, transport)
     }
-    /// Opaque identity of the credential lease actually selected by `resolve_credential`. Production
-    /// overrides this for direct keys and Bedrock; injected providers retain a deterministic scope-bound id.
     fn credential_cache_identity(
         &self,
         provider: &ProviderId,
@@ -915,8 +885,6 @@ pub trait ProviderAccess: Send + Sync {
         digest.update(scope.connection_scope_id.as_str().as_bytes());
         digest.finish().as_ref().try_into().ok()
     }
-    /// Clear cached/rejected credential state after an app-owned secret or account configuration changes.
-    /// The default keeps injected and unsupported directories source-compatible.
     fn invalidate_credentials(&self, _provider: &ProviderId, _transport: &TransportId) {}
     fn catalog(
         &self,
@@ -940,7 +908,6 @@ pub struct ProviderStateDto {
     pub descriptor: ProviderDescriptor,
     pub credential: CredentialState,
     pub models: Vec<ModelDescriptor>,
-    /// Service/IAM/quota/model failure remains distinct from token readiness.
     pub service_error: Option<ErrorCode>,
 }
 
@@ -1071,8 +1038,7 @@ struct AdHocEntry {
     cost: Option<CostEstimate>,
 }
 
-/// Borrowed content view for the assistant UI. It is intentionally non-serializable and redacted in Debug;
-/// an eventual Tauri command must copy it only into the intended live window response.
+// Not serializable on purpose, and redacted in debug output.
 pub struct QuestionContent<'a> {
     pub question: &'a str,
     pub answer: Option<&'a str>,
@@ -1128,22 +1094,17 @@ impl fmt::Debug for QueuedCall {
     }
 }
 
-/// Runtime state of one question subscription. The spec is what the owner saved; the rest is per
-/// session and never persisted.
 #[derive(Debug)]
 struct SubscriptionState {
     spec: SubscriptionSpec,
-    /// Progress at the moment the last accepted submission was built; runs are judged against it.
     baseline: ProgressLedger,
-    /// The baseline before the current queued submission, restored if that call never dispatches.
+    // Restored if the call never dispatches, so its progress isn't lost.
     baseline_before_submit: Option<ProgressLedger>,
     run_count: u64,
     last_dispatched_at_micros: Option<u64>,
-    /// `asked_of_me` only: a Them row passed the question pre-filter since the last run.
     cue_seen: bool,
-    /// "Catch up now": run at the next opportunity regardless of thresholds and quiet.
     force_due: bool,
-    /// Not offered again before this instant (set after a refused submission).
+    // Set after a refused submission, so the app isn't asked to rebuild it every tick.
     defer_until_micros: u64,
 }
 
@@ -1172,14 +1133,11 @@ impl SubscriptionState {
     }
 }
 
-/// Content-free per-subscription status for the assistant view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SubscriptionStatusDto {
     pub id: SubscriptionId,
     pub run_count: u64,
-    /// A call for this subscription is queued or running.
     pub in_flight: bool,
-    /// The subscription has met its thresholds and will run once its quiet period passes.
     pub pending: bool,
 }
 
@@ -1208,7 +1166,6 @@ struct ActiveCall {
     dispatch_started_at_micros: Option<u64>,
     dispatched_at_unix_ms: Option<i64>,
     first_text_seen: bool,
-    /// Bounded raw prefix of a streamed question answer (JSON), for partial display only.
     partial_stream: Option<String>,
     observed_terminal_usage: Option<NormalizedUsage>,
     model: ModelId,
@@ -1216,8 +1173,7 @@ struct ActiveCall {
     deadline: MonotonicDeadline,
 }
 
-/// Provider worker ticket. It owns the immutable request until completion, allowing late completions to
-/// retain all content-free telemetry even after the request was canceled. It has no serialization surface.
+// Holds the request until completion, so a cancelled call still reports its usage.
 pub struct DispatchTicket {
     sequence: u64,
     call: Arc<RequestSubmission>,
@@ -1250,8 +1206,7 @@ impl DispatchTicket {
         &self.cancel
     }
 
-    /// Execute only on a dedicated provider worker. The adapter is injected; this helper creates no
-    /// transport and refuses descriptor substitution.
+    // Runs on a provider worker only, and refuses an adapter for another provider.
     pub fn execute_with(
         &self,
         adapter: &mut dyn ProviderAdapter,
@@ -1264,11 +1219,9 @@ impl DispatchTicket {
     }
 }
 
-/// Content-bearing result ready for the narrow live/pipeline integration boundary. Final output is always
-/// recovery-committed before this value exists. Debug output cannot reveal replacement/answer text.
+// A final result is always committed for recovery before this exists.
 pub struct ApplyReady {
     pub call_id: CallId,
-    /// Differs only when an encrypted Final journal from an earlier process is being resumed.
     pub journal_call_id: Option<CallId>,
     pub lane: Lane,
     pub fence: RequestFence,
@@ -1294,8 +1247,7 @@ pub struct ProviderPrepareSpec {
     pub provider: ProviderId,
     pub transport: TransportId,
     pub scope: ProviderScope,
-    /// Vertex has its own asynchronous credential state machine; once it is Ready, catalog preparation uses
-    /// that projection instead of asking the generic directory to rediscover ADC.
+    // Vertex resolves its own credential, so the generic directory must not rediscover it.
     pub credential_override: Option<CredentialState>,
     pub force_refresh: bool,
 }
@@ -1378,8 +1330,8 @@ pub enum CoordinatorError {
     EventFenceMismatch,
     #[error("Vertex resolver completion is stale")]
     StaleVertexAttempt,
-    #[error("encrypted post-processing store failed")]
-    Store,
+    #[error("encrypted post-processing store failed: {0}")]
+    Store(ErrorCode),
     #[error("final application fence is stale")]
     StaleApplication,
 }
@@ -1390,9 +1342,7 @@ impl From<VertexResolverError> for CoordinatorError {
     }
 }
 
-/// Pure/injected coordinator. Drive it from its dedicated app thread; provider calls execute from tickets on
-/// separate bounded workers. None of its submission methods are intended for HAL/capture threads—those use
-/// [`CoordinatorIngress::try_send`] below.
+// Nothing here may run on a capture or audio thread; those use `CoordinatorIngress::try_send`.
 pub struct PostprocessCoordinator {
     clock: Arc<dyn CoordinatorClock>,
     digest_key: Arc<DigestKey>,
@@ -1458,10 +1408,11 @@ impl PostprocessCoordinator {
         )
     }
 
-    /// Restore the already-validated, secret-free hosted document at process startup. This avoids replaying
-    /// Settings patches (and rewriting the file) merely to seed runtime state. Callers must always supply
-    /// the current process epoch; stale persisted epochs are never accepted.
-    #[allow(clippy::too_many_arguments)]
+    // The caller always supplies the current process epoch; a stored one is stale.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate fact of the request, and no caller holds them grouped"
+    )]
     pub fn new_with_snapshot(
         snapshot: ControlSnapshotDto,
         subscriptions: Vec<SubscriptionSpec>,
@@ -1475,7 +1426,7 @@ impl PostprocessCoordinator {
         let providers: Arc<dyn ProviderAccess> = Arc::from(providers);
         let session_generation = snapshot.session_generation;
         let control = PostprocessControl { snapshot };
-        let vertex = VertexCredentialResolver::new(Box::new(VertexClock(clock.clone())));
+        let vertex = VertexCredentialResolver::new(Box::new(VertexClock(Arc::clone(&clock))));
         let provider_states = provider_support_catalog()
             .into_iter()
             .map(|descriptor| {
@@ -1546,7 +1497,7 @@ impl PostprocessCoordinator {
     }
 
     pub fn provider_access(&self) -> Arc<dyn ProviderAccess> {
-        self.providers.clone()
+        Arc::clone(&self.providers)
     }
 
     pub fn watermark(&self) -> TranscriptWatermark {
@@ -1557,8 +1508,7 @@ impl PostprocessCoordinator {
         self.store.purge_reusable_cache()
     }
 
-    /// Explicit Settings refresh. Catalog discovery remains injected and returns only typed descriptors;
-    /// credential bytes and provider response bodies can never cross this boundary.
+    // Credential bytes and provider responses can't cross this boundary.
     pub fn refresh_provider(
         &mut self,
         provider: &ProviderId,
@@ -1581,16 +1531,22 @@ impl PostprocessCoordinator {
         } else {
             self.providers.resolve_credential(provider, transport)
         };
-        // A catalog failure is published on the card before it is returned. Reporting it only as a command
-        // error left the pane saying "no models" for causes — an unbuildable connection scope, a region the
-        // adapter was not built for — that say nothing about the catalog being empty.
+        // Published on the card as well, because otherwise the pane says "no models" for causes
+        // that have nothing to do with the catalog.
         let catalog = match &credential {
             CredentialState::Ready { .. } => self
                 .providers
                 .refresh_catalog(provider, transport, scope)
                 .map(|catalog| catalog.models)
                 .map_err(|error| error.code),
-            _ => Ok(Vec::new()),
+            CredentialState::Absent
+            | CredentialState::Resolving
+            | CredentialState::AwaitingUser
+            | CredentialState::DeviceAuthorization { .. }
+            | CredentialState::Refreshing
+            | CredentialState::Rejected
+            | CredentialState::Unsupported { .. }
+            | CredentialState::Error { .. } => Ok(Vec::new()),
         };
         let state = ProviderStateDto {
             descriptor: descriptor.clone(),
@@ -1606,8 +1562,8 @@ impl PostprocessCoordinator {
         catalog.map(|_| state)
     }
 
-    /// Install a worker-produced explicit refresh without repeating credential/catalog I/O on the serial
-    /// coordinator. Settings, cancellation, and deadline ticks remain serviceable while the worker is slow.
+    // Runs without network access, so settings and deadlines stay responsive while the worker is
+    // slow.
     pub fn complete_provider_refresh(
         &mut self,
         spec: &ProviderPrepareSpec,
@@ -1648,8 +1604,7 @@ impl PostprocessCoordinator {
         catalog.map(|_| state)
     }
 
-    /// Refresh only the secret-free credential projection. Device authorization uses this while a human
-    /// completes the browser step; catalog discovery waits for both authorization and a persisted scope.
+    // Skips the catalog, which has to wait for the sign-in and a saved scope.
     pub fn sync_provider_credential(
         &mut self,
         provider: &ProviderId,
@@ -1710,10 +1665,8 @@ impl PostprocessCoordinator {
                 | ControlPatch::SetLaneEnabled { enabled: false, .. }
                 | ControlPatch::SetPinnedAuto(false)
         );
-        // These payloads are persisted by their narrow owner before this fence-only patch reaches the
-        // coordinator (hosted preferences for scope/default steering, private word-bank document for bank).
-        // Session steering is intentionally memory-only. Rewriting hosted.toml here adds no durability and
-        // could leave newly persisted semantics active under an old fence if that unrelated write failed.
+        // Their owner has saved these already; rewriting the document here could leave them active
+        // under an old fence if that write failed.
         let externally_persisted = matches!(
             patch,
             ControlPatch::ProviderScopeChanged
@@ -1739,7 +1692,7 @@ impl PostprocessCoordinator {
             if !externally_persisted {
                 self.persistence
                     .persist(&proposed)
-                    .map_err(|_| ControlError::Persistence)?;
+                    .map_err(ControlError::Persistence)?;
             }
             self.control.commit(proposed.clone());
             self.cancel_scope(scope);
@@ -1785,13 +1738,19 @@ impl PostprocessCoordinator {
             .cloned()
             .collect::<Vec<_>>();
         for call_id in pending_live {
-            let _ = self.acknowledge_live_application(&call_id, Err(ErrorCode::Superseded));
+            noted(
+                self.acknowledge_live_application(&call_id, Err(ErrorCode::Superseded)),
+                "acknowledge_live_application",
+            );
         }
         let snapshot = self.control.begin_session()?;
         self.queue.clear();
         self.ad_hoc.clear();
         for awaiting in self.awaiting_final_apply.values() {
-            let _ = self.store.abandon_final(&awaiting.boundary);
+            noted(
+                self.store.abandon_final(&awaiting.boundary),
+                "abandon_final",
+            );
         }
         self.awaiting_final_apply.clear();
         self.vertex.clear_pending();
@@ -1807,7 +1766,6 @@ impl PostprocessCoordinator {
         Ok(snapshot)
     }
 
-    /// Assign the next transcript revision and compute meaningful pinned progress from newly finalized rows.
     pub fn observe_finalized_rows(
         &mut self,
         rows: &[TranscriptRow],
@@ -1822,7 +1780,7 @@ impl PostprocessCoordinator {
             .ok_or(SubmitError::GenerationOverflow)?;
         let words = rows.iter().try_fold(0u64, |sum, row| {
             let count = u64::try_from(row.text.unicode_words().count())
-                .map_err(|_| SubmitError::GenerationOverflow)?;
+                .map_err(|std::num::TryFromIntError { .. }| SubmitError::GenerationOverflow)?;
             sum.checked_add(count)
                 .ok_or(SubmitError::GenerationOverflow)
         })?;
@@ -1844,7 +1802,7 @@ impl PostprocessCoordinator {
         self.watermark.finalized_rows = self
             .watermark
             .finalized_rows
-            .checked_add(u64::try_from(rows.len()).map_err(|_| SubmitError::GenerationOverflow)?)
+            .checked_add(rows.len() as u64)
             .ok_or(SubmitError::GenerationOverflow)?;
         self.last_progress_at_micros = self.clock.monotonic_micros();
         self.progress.observe(rows, self.last_progress_at_micros);
@@ -1859,12 +1817,9 @@ impl PostprocessCoordinator {
         Ok(self.watermark)
     }
 
-    /// Replace the saved subscription set. A subscription whose question, preset or context changed (or
-    /// that is new) has its in-flight work canceled and its progress baseline reset so the transcript
-    /// already on screen is answered; unchanged ones keep their state. Bumps the question revision so
-    /// every earlier subscription call is fenced out.
+    // Bumping the revision fences out every earlier subscription call.
     pub fn set_subscriptions(&mut self, specs: Vec<SubscriptionSpec>) -> Result<(), SubmitError> {
-        validate_set(&specs).map_err(|_| SubmitError::InvalidQuestion)?;
+        validate_set(&specs).map_err(SubmitError::InvalidSubscriptions)?;
         let mut next: BTreeMap<SubscriptionId, SubscriptionState> = BTreeMap::new();
         for spec in specs {
             let state = match self.subscriptions.remove(&spec.id) {
@@ -1893,7 +1848,7 @@ impl PostprocessCoordinator {
         self.subscriptions = next;
         self.control
             .commit_pinned_question_revision()
-            .map_err(|_| SubmitError::GenerationOverflow)?;
+            .map_err(|error| noted_as(&error, SubmitError::GenerationOverflow))?;
         self.push_event(CoordinatorEventDto::ControlChanged(Box::new(
             self.control.snapshot().clone(),
         )));
@@ -1929,8 +1884,7 @@ impl PostprocessCoordinator {
             .map_or(0, |state| state.run_count)
     }
 
-    /// "Catch up now": run the subscription at the next opportunity whatever the thresholds say. A call
-    /// already in flight is left to finish; the forced run follows it.
+    // A call in flight finishes first.
     pub fn run_subscription_now(&mut self, id: &SubscriptionId) -> Result<(), SubmitError> {
         let state = self
             .subscriptions
@@ -1941,8 +1895,6 @@ impl PostprocessCoordinator {
         Ok(())
     }
 
-    /// Hold a subscription back (after its submission was refused) so the app is not asked to rebuild
-    /// it every tick.
     pub fn defer_subscription(&mut self, id: &SubscriptionId, micros: u64) {
         if let Some(state) = self.subscriptions.get_mut(id) {
             state.defer_until_micros = self.clock.monotonic_micros().saturating_add(micros);
@@ -1962,8 +1914,6 @@ impl PostprocessCoordinator {
         })
     }
 
-    /// Thresholds only (not quiet, spacing, or in-flight state): enough relevant progress since the
-    /// baseline, plus the `asked_of_me` cue, or an explicit "run now".
     fn subscription_thresholds_met(&self, state: &SubscriptionState, _now: u64) -> bool {
         if state.force_due {
             return true;
@@ -1977,9 +1927,7 @@ impl PostprocessCoordinator {
         state.spec.preset != SubscriptionPreset::AskedOfMe || state.cue_seen
     }
 
-    /// The subscriptions the app should build and submit right now: enabled, automatic questions on,
-    /// thresholds met, quiet period and minimum spacing elapsed, nothing in flight for the same id, and
-    /// not deferred. Order is by id so the app's work is deterministic.
+    // Ordered by id, so the app's work is deterministic.
     pub fn due_subscriptions(&self, now: u64) -> Vec<SubscriptionId> {
         let control = self.control.snapshot();
         if !control.enabled_for(Lane::PinnedQuestion) || !control.pinned_auto_enabled {
@@ -2006,9 +1954,8 @@ impl PostprocessCoordinator {
             .collect()
     }
 
-    /// Submit the request the app built for a due subscription. The request must be on the
-    /// `PinnedQuestion` lane and carry the subscription id as its `target_id`. It is fenced with the
-    /// current question revision and runs FIFO behind other subscription work.
+    // The request carries the subscription id as its target, which is what attributes and fences
+    // the call.
     pub fn submit_subscription(
         &mut self,
         id: &SubscriptionId,
@@ -2042,7 +1989,6 @@ impl PostprocessCoordinator {
         Ok(())
     }
 
-    /// Cancel every queued or active call of one subscription.
     fn cancel_subscription(&mut self, id: &SubscriptionId, reason: CancellationReason) {
         let matches = |lane: Lane, target: Option<&corti_postprocess::TargetId>| {
             lane == Lane::PinnedQuestion
@@ -2071,8 +2017,6 @@ impl PostprocessCoordinator {
         }
     }
 
-    /// A subscription call that left the queue without dispatching gives its progress back so the
-    /// next tick can offer the subscription again.
     fn restore_subscription_baseline(&mut self, request: &HostedRequest) {
         if request.lane != Lane::PinnedQuestion {
             return;
@@ -2090,7 +2034,6 @@ impl PostprocessCoordinator {
         }
     }
 
-    /// The presentable prefix of a running question call's streamed answer, if any text has arrived.
     pub fn partial_answer(&self, call_id: &CallId) -> Option<String> {
         self.active
             .get(call_id)
@@ -2180,14 +2123,11 @@ impl PostprocessCoordinator {
             return Err(SubmitError::WrongLane);
         }
         self.validate_submission(&submission, watermark, lane)?;
-        // Live is FIFO and never-drop: the app's batcher decides which rows form a request and keeps
-        // at most one Live call outstanding, so a queued Live call is never superseded here.
-        // Subscription questions are single-flight per subscription and enqueue through
-        // `submit_subscription`.
+        // A queued live call is never superseded: the app's batcher decides which rows form a
+        // request and keeps one outstanding.
         self.enqueue(submission, watermark, question_revision, debounce_micros)
     }
 
-    /// Replace the per-lane deadlines; applies to calls enqueued or dispatched from now on.
     pub fn set_deadlines(&mut self, deadlines: LaneDeadlines) {
         self.deadlines = deadlines;
     }
@@ -2196,8 +2136,7 @@ impl PostprocessCoordinator {
         self.deadlines
     }
 
-    /// Whether the outstanding Live call is parked on a credential (Vertex unarmed or a provider still
-    /// resolving) rather than executing — a backlog behind it is expected, not a sign of slowness.
+    // A backlog behind a missing credential is expected and not a sign of slowness.
     pub fn live_call_is_arming(&self) -> bool {
         self.queue.iter().any(|queued| {
             queued.submission.request.lane == Lane::Live
@@ -2208,8 +2147,7 @@ impl PostprocessCoordinator {
         })
     }
 
-    /// Whether a Live call is queued, active, or awaiting application — the app's batcher holds further
-    /// rows until this is false so at most one Live batch is ever outstanding.
+    // The app holds further rows until this is false, so at most one live batch is outstanding.
     pub fn live_work_pending(&self) -> bool {
         self.queue
             .iter()
@@ -2289,8 +2227,7 @@ impl PostprocessCoordinator {
                     .min(now.saturating_add(self.deadlines.question_micros)),
             );
         } else if lane == Lane::Live {
-            // A Live call queued behind the in-flight one must survive that call; its own terminal
-            // deadline is re-established at dispatch.
+            // It has to outlive the call in front of it; dispatch sets its own deadline.
             submission.request.deadline = MonotonicDeadline(
                 submission.request.deadline.0.max(
                     now.saturating_add(
@@ -2379,9 +2316,6 @@ impl PostprocessCoordinator {
             })
     }
 
-    /// Tick deterministic deadlines/debounces. Vertex resolution itself is driven separately so callers can
-    /// hand the opaque attempt to an injected ADC worker. Subscription scheduling is pull-based: the app
-    /// asks `due_subscriptions` after each tick and builds only the requests that are due.
     pub fn tick(&mut self) {
         let now = self.clock.monotonic_micros();
         self.expire_queued(now);
@@ -2426,9 +2360,8 @@ impl PostprocessCoordinator {
                             && pending.fence() == &queued.submission.request.fence)
                 });
                 if retained && !queued.submission.request.deadline.is_expired_at(now) {
-                    // The Vertex resolver intentionally keeps one newest slot per automatic lane. Every
-                    // chunk in one final group shares the exact fence, so retain the complete group rather
-                    // than dispatching only the last sequence and dropping otherwise valid chunks.
+                    // The resolver keeps one slot per lane, so take the whole group or its other
+                    // chunks would be lost.
                     queued.stage = QueueStage::ReadyForCatalog;
                     catching_up.push((
                         queued.submission.request.lane,
@@ -2495,9 +2428,7 @@ impl PostprocessCoordinator {
         self.push_event(CoordinatorEventDto::ProviderState(Box::new(state)));
     }
 
-    /// Clear account/project-scoped catalog data after Settings changes a connection scope. Credential
-    /// readiness may remain valid (notably Vertex ADC), but model availability must be refreshed for the
-    /// new exact scope before another Settings selection is accepted.
+    // The credential may stay valid, but the new scope has its own models.
     pub fn invalidate_provider_scope(&mut self, provider: &ProviderId, transport: &TransportId) {
         self.providers.invalidate_catalog(provider, transport);
         let key = (provider.clone(), transport.clone());
@@ -2509,8 +2440,6 @@ impl PostprocessCoordinator {
         }
     }
 
-    /// Re-check direct credentials only after an injected auth manager reports a change. There is no ambient
-    /// polling; Vertex's exact five-second cadence is handled by its dedicated resolver above.
     pub fn notify_credentials_changed(&mut self, provider: &ProviderId, transport: &TransportId) {
         self.providers.invalidate_credentials(provider, transport);
         let projected = self.providers.credential_state(provider, transport);
@@ -2518,8 +2447,8 @@ impl PostprocessCoordinator {
             .provider_states
             .get_mut(&(provider.clone(), transport.clone()))
         {
-            // Invalidation only makes a check pending. `Resolving` is reserved for a worker that is actually
-            // running; projecting it here left Settings claiming an indefinite active check after Save.
+            // `Resolving` means a worker is running; using it here left Settings claiming a check
+            // that never ended.
             state.credential = projected;
             state.service_error = None;
             let state = state.clone();
@@ -2542,9 +2471,7 @@ impl PostprocessCoordinator {
         }
     }
 
-    /// Fence only work routed through the changed provider. Persisted scope/credential identity is already
-    /// part of new request keys, so unrelated transports neither need a global control revision nor a raw
-    /// fallback when one provider is edited.
+    // Requests already carry their scope and credential identity, so other providers need no fence.
     pub fn cancel_provider_requests(&mut self, provider: &ProviderId, transport: &TransportId) {
         let reason = CancellationReason::ModelChanged;
         for active in self.active.values() {
@@ -2552,7 +2479,7 @@ impl PostprocessCoordinator {
             {
                 active.cancel.cancel(reason);
                 if let Some(boundary) = active.final_boundary.as_ref() {
-                    let _ = self.store.abandon_final(boundary);
+                    noted(self.store.abandon_final(boundary), "abandon_final");
                 }
             }
         }
@@ -2565,7 +2492,10 @@ impl PostprocessCoordinator {
             .map(|(call_id, _)| call_id.clone())
             .collect::<Vec<_>>();
         for call_id in pending_live {
-            let _ = self.acknowledge_live_application(&call_id, Err(ErrorCode::Superseded));
+            noted(
+                self.acknowledge_live_application(&call_id, Err(ErrorCode::Superseded)),
+                "acknowledge_live_application",
+            );
         }
         let mut retained = VecDeque::with_capacity(self.queue.len());
         let mut removed = Vec::new();
@@ -2583,8 +2513,7 @@ impl PostprocessCoordinator {
         }
     }
 
-    /// Perform one scheduler step. Repeated calls drain ready work; each returned ticket must go to a bounded
-    /// provider worker rather than execute on this coordinator or a capture/ASR thread.
+    // Each ticket must go to a provider worker, never run on this thread.
     pub fn dispatch_next(&mut self) -> DispatchOutcome {
         self.tick();
         let now = self.clock.monotonic_micros();
@@ -2607,10 +2536,9 @@ impl PostprocessCoordinator {
                 DispatchOutcome::Waiting
             };
         };
-        let mut queued = self
-            .queue
-            .remove(index)
-            .expect("selected queue index exists");
+        let Some(mut queued) = self.queue.remove(index) else {
+            return DispatchOutcome::Waiting;
+        };
         let call_id = queued.submission.request.call_id.clone();
         let lane = queued.submission.request.lane;
         if queued.stage == QueueStage::WaitingIdentical {
@@ -2726,13 +2654,19 @@ impl PostprocessCoordinator {
         if queued.stage == QueueStage::NeedsAuth {
             if is_vertex(&queued.submission.request) {
                 if lane.is_automatic() {
-                    let pending = VertexAutoPending::new(
+                    let pending = match VertexAutoPending::new(
                         lane,
                         queued.sequence,
                         queued.submission.request.fence.clone(),
                         queued.submission.request.deadline,
-                    )
-                    .expect("automatic lane accepted by Vertex pending");
+                    ) {
+                        Ok(pending) => pending,
+                        Err(error) => {
+                            let code = noted_as(&error, ErrorCode::Internal);
+                            self.finish_queued_failure(&queued, code);
+                            return DispatchOutcome::Failed { call_id, code };
+                        }
+                    };
                     let intent = self.vertex.intend_auto_dispatch(pending);
                     if let Some(warning) = intent.warning {
                         self.push_event(CoordinatorEventDto::Notice(NoticeDto {
@@ -2842,8 +2776,8 @@ impl PostprocessCoordinator {
             .values()
             .any(|active| active.request_key == queued.submission.request_key)
         {
-            // The first identical request owns provider egress. Re-enter exact lookup after it settles so a
-            // validated result fans out through the encrypted/memory cache instead of issuing a duplicate.
+            // Goes back to the cache lookup once the first identical request settles, instead of
+            // paying twice.
             queued.stage = QueueStage::WaitingIdentical;
             self.queue.push_back(queued);
             return DispatchOutcome::Backpressured;
@@ -2879,9 +2813,8 @@ impl PostprocessCoordinator {
                 }
                 queued.final_prepared = true;
             }
-            // Persist the ambiguous-dispatch boundary before handing any ticket to a transport thread. A
-            // crash after this point may require explicit retry even if the OS never scheduled the worker,
-            // but it can never silently repeat a paid request whose body may have left the process.
+            // Durable before the ticket leaves: a crash after this may need an explicit retry, but
+            // can never repeat a paid request silently.
             let boundary = final_boundary(&queued.submission);
             if self.store.mark_final_dispatched(&boundary).is_err() {
                 self.finish_queued_failure(&queued, ErrorCode::Cache);
@@ -2937,7 +2870,7 @@ impl PostprocessCoordinator {
             lane,
             state: match lane {
                 Lane::Final => LaneStateDto::Finalizing,
-                _ => LaneStateDto::Rewriting,
+                Lane::Live | Lane::PinnedQuestion | Lane::AdHocQuestion => LaneStateDto::Rewriting,
             },
             code: None,
             fence: ui_fence(&submission.request.fence),
@@ -2974,14 +2907,12 @@ impl PostprocessCoordinator {
                 && queued.submission.request.transport == request.spec.transport
                 && queued.submission.scope == request.spec.scope
         }) else {
-            // Cancellation, a deadline, or a settings fence may have removed the call while resolution was
-            // blocked. Its late secret-free completion has no state to mutate.
+            // The call may have been cancelled while its credential resolved.
             return DispatchOutcome::Waiting;
         };
-        let mut queued = self
-            .queue
-            .remove(index)
-            .expect("matched prepare queue index");
+        let Some(mut queued) = self.queue.remove(index) else {
+            return DispatchOutcome::Waiting;
+        };
         let call_id = queued.submission.request.call_id.clone();
         let lane = queued.submission.request.lane;
         self.publish_provider_credential(&queued, preparation.projected_credential);
@@ -3181,7 +3112,7 @@ impl PostprocessCoordinator {
         if provider_count >= MAX_PROVIDER_CALLS {
             return false;
         }
-        // Final work cannot occupy the reserved fourth interactive slot.
+        // A final call must not take the slot reserved for interactive work.
         queued.submission.request.lane != Lane::Final
             || (self.active.len() < MAX_GLOBAL_PROVIDER_CALLS - 1
                 && self.active_lane_count(Lane::Final) < MAX_FINAL_CALLS)
@@ -3237,8 +3168,8 @@ impl PostprocessCoordinator {
             self.finish_queued_failure(&queued, code);
             return DispatchOutcome::Failed { call_id, code };
         }
-        // Legacy journals may not contain terminal telemetry. Bind synthesized metadata to the durable call
-        // rather than publishing the throwaway recovery-attempt identity.
+        // An older journal may lack telemetry, so use the durable call's id and not this recovery
+        // attempt's.
         terminal.call_id = boundary.call_id.clone();
         terminal.request_group_id = boundary.request_group_id.clone();
         self.awaiting_final_apply.insert(
@@ -3279,7 +3210,10 @@ impl PostprocessCoordinator {
         let validated = match validate_output(&queued.submission, output) {
             Ok(output) => output,
             Err(code) => {
-                let _ = self.store.evict_corrupt(queued.submission.request_key);
+                noted(
+                    self.store.evict_corrupt(queued.submission.request_key),
+                    "evict_corrupt",
+                );
                 self.finish_queued_failure(&queued, code);
                 return DispatchOutcome::Failed { call_id, code };
             }
@@ -3344,14 +3278,18 @@ impl PostprocessCoordinator {
             && let Err(code) = self.prepare_waiting_final_group(&queued.submission.request.group_id)
         {
             if let Some(boundary) = final_boundary.as_ref() {
-                let _ = self.store.abandon_final(boundary);
+                noted(self.store.abandon_final(boundary), "abandon_final");
             }
             self.finish_queued_failure(&queued, code);
             return DispatchOutcome::Failed { call_id, code };
         }
         match queued.submission.request.lane {
             Lane::Final => {
-                let boundary = final_boundary.expect("Final cache hit prepared a journal");
+                let Some(boundary) = final_boundary else {
+                    let code = ErrorCode::Internal;
+                    self.finish_queued_failure(&queued, code);
+                    return DispatchOutcome::Failed { call_id, code };
+                };
                 self.awaiting_final_apply.insert(
                     call_id.clone(),
                     AwaitingFinalApply {
@@ -3366,7 +3304,7 @@ impl PostprocessCoordinator {
                     .insert(call_id.clone(), telemetry.clone());
             }
             Lane::PinnedQuestion | Lane::AdHocQuestion => {
-                let _ = self.store.record_terminal(&telemetry);
+                noted(self.store.record_terminal(&telemetry), "record_terminal");
                 self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
                 self.finish_question_success(&call_id, &validated, &telemetry);
                 self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
@@ -3410,8 +3348,7 @@ impl PostprocessCoordinator {
             ProviderEventKind::TextDelta(delta) => {
                 if !active.cancel.is_cancelled() {
                     active.first_text_seen = true;
-                    // Question answers stream as one JSON object; keep a bounded prefix so the
-                    // assistant can show the answer as it forms. Rewrite lanes never surface partials.
+                    // Rewrites never show partial text.
                     if active.context.lane.is_question() {
                         let stream = active.partial_stream.get_or_insert_with(String::new);
                         if stream.len().saturating_add(delta.as_str().len())
@@ -3516,20 +3453,18 @@ impl PostprocessCoordinator {
             })
             .or_else(|| deadline_expired.then_some(CancellationReason::Deadline));
 
-        let (terminal_usage, latency, cache, output, provider_error) = match result {
+        let (terminal_usage, latency, cache, output) = match result {
             Ok(terminal) => (
                 terminal.usage,
                 terminal.latency,
                 terminal.cache,
-                Some(terminal.output),
-                None,
+                Ok(terminal.output),
             ),
             Err(error) => (
                 observed_usage.unwrap_or_else(NormalizedUsage::unknown),
                 LatencyFields::default(),
                 CacheObservation::None,
-                None,
-                Some(error.code),
+                Err(error.code),
             ),
         };
         let usage = if terminal_usage == NormalizedUsage::unknown() {
@@ -3556,7 +3491,7 @@ impl PostprocessCoordinator {
                 ?lane,
                 ?reason,
                 provider_sent,
-                result_ok = provider_error.is_none() && output.is_some(),
+                result_ok = output.is_ok(),
                 "hosted result discarded"
             );
             let telemetry = self.telemetry_for_ticket(
@@ -3572,56 +3507,57 @@ impl PostprocessCoordinator {
                 dispatched_at,
             );
             if let Some(boundary) = final_boundary.as_ref() {
-                let _ = self.store.abandon_final(boundary);
+                noted(self.store.abandon_final(boundary), "abandon_final");
             }
-            let _ = self.store.record_terminal(&telemetry);
+            noted(self.store.record_terminal(&telemetry), "record_terminal");
             self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
             self.finish_question_failure(&call_id, code, &telemetry);
             self.after_lane_completion(lane);
             return CompletionOutcome::Discarded { call_id, code };
         }
 
-        if let Some(code) = provider_error {
-            tracing::warn!(
-                target: "corti::hosted",
-                call_id = %call_id,
-                ?lane,
-                ?code,
-                provider_sent,
-                "hosted call failed"
-            );
-            if code == ErrorCode::AuthRejected {
-                self.reject_provider_credential(&ticket);
+        let output = match output {
+            Ok(output) => output,
+            Err(code) => {
+                tracing::warn!(
+                    target: "corti::hosted",
+                    call_id = %call_id,
+                    ?lane,
+                    ?code,
+                    provider_sent,
+                    "hosted call failed"
+                );
+                if code == ErrorCode::AuthRejected {
+                    self.reject_provider_credential(&ticket);
+                }
+                let telemetry = self.telemetry_for_ticket(
+                    &ticket,
+                    TerminalOutcomeDto::Failed,
+                    Some(code),
+                    provider_sent,
+                    false,
+                    cache,
+                    usage,
+                    cost,
+                    latency,
+                    dispatched_at,
+                );
+                if let Some(boundary) = final_boundary.as_ref() {
+                    noted(self.store.abandon_final(boundary), "abandon_final");
+                }
+                noted(self.store.record_terminal(&telemetry), "record_terminal");
+                self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
+                self.finish_question_failure(&call_id, code, &telemetry);
+                self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
+                    lane,
+                    state: LaneStateDto::Failed,
+                    code: Some(code),
+                    fence: ui_fence(&ticket.call.request.fence),
+                }));
+                self.after_lane_completion(lane);
+                return CompletionOutcome::Failed { call_id, code };
             }
-            let telemetry = self.telemetry_for_ticket(
-                &ticket,
-                TerminalOutcomeDto::Failed,
-                Some(code),
-                provider_sent,
-                false,
-                cache,
-                usage,
-                cost,
-                latency,
-                dispatched_at,
-            );
-            if let Some(boundary) = final_boundary.as_ref() {
-                let _ = self.store.abandon_final(boundary);
-            }
-            let _ = self.store.record_terminal(&telemetry);
-            self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
-            self.finish_question_failure(&call_id, code, &telemetry);
-            self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
-                lane,
-                state: LaneStateDto::Failed,
-                code: Some(code),
-                fence: ui_fence(&ticket.call.request.fence),
-            }));
-            self.after_lane_completion(lane);
-            return CompletionOutcome::Failed { call_id, code };
-        }
-
-        let output = output.expect("successful terminal has output");
+        };
         let cache_output = output.clone();
         let validated = match validate_output(&ticket.call, output) {
             Ok(output) => output,
@@ -3639,9 +3575,9 @@ impl PostprocessCoordinator {
                     dispatched_at,
                 );
                 if let Some(boundary) = final_boundary.as_ref() {
-                    let _ = self.store.abandon_final(boundary);
+                    noted(self.store.abandon_final(boundary), "abandon_final");
                 }
-                let _ = self.store.record_terminal(&telemetry);
+                noted(self.store.record_terminal(&telemetry), "record_terminal");
                 self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
                 self.finish_question_failure(&call_id, code, &telemetry);
                 self.after_lane_completion(lane);
@@ -3671,12 +3607,12 @@ impl PostprocessCoordinator {
         });
         if commit.is_err() {
             if let Some(boundary) = final_boundary.as_ref() {
-                let _ = self.store.abandon_final(boundary);
+                noted(self.store.abandon_final(boundary), "abandon_final");
             }
             let mut failed = telemetry.clone();
             failed.outcome = TerminalOutcomeDto::Failed;
             failed.error = Some(ErrorCode::Cache);
-            let _ = self.store.record_terminal(&failed);
+            noted(self.store.record_terminal(&failed), "record_terminal");
             self.push_terminal_events(&failed, AccountingFinalityDto::Final);
             self.finish_question_failure(&call_id, ErrorCode::Cache, &failed);
             self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
@@ -3710,7 +3646,12 @@ impl PostprocessCoordinator {
         }
         match lane {
             Lane::Final => {
-                let boundary = final_boundary.expect("Final provider result committed a journal");
+                let Some(boundary) = final_boundary else {
+                    let code = ErrorCode::Internal;
+                    self.finish_question_failure(&call_id, code, &telemetry);
+                    self.after_lane_completion(lane);
+                    return CompletionOutcome::Failed { call_id, code };
+                };
                 self.awaiting_final_apply.insert(
                     call_id.clone(),
                     AwaitingFinalApply {
@@ -3725,7 +3666,7 @@ impl PostprocessCoordinator {
                     .insert(call_id.clone(), telemetry.clone());
             }
             Lane::PinnedQuestion | Lane::AdHocQuestion => {
-                let _ = self.store.record_terminal(&telemetry);
+                noted(self.store.record_terminal(&telemetry), "record_terminal");
                 self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
                 self.finish_question_success(&call_id, &validated, &telemetry);
                 self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
@@ -3748,14 +3689,11 @@ impl PostprocessCoordinator {
     }
 
     fn after_lane_completion(&mut self, _lane: Lane) {
-        // A subscription that progressed while its call ran is offered again by `due_subscriptions`
-        // once the quiet period passes: the baseline moved at submission, so the comparison is exact.
         self.trim_ad_hoc();
     }
 
-    /// A Live result is fenced per target row, not per transcript revision: newer rows arriving while a
-    /// rewrite was in flight never invalidate it. The store's per-row identity check (row id, speaker,
-    /// timing) is the remaining content fence, and a new session generation still discards everything.
+    // Fenced per row, not per transcript revision, so rows that arrive during a rewrite don't
+    // invalidate it.
     fn transcript_application_is_current(&self, lane: Lane, fence: &RequestFence) -> bool {
         lane != Lane::Live || fence.session_generation == self.watermark.session_generation
     }
@@ -3806,7 +3744,7 @@ impl PostprocessCoordinator {
                 };
                 telemetry.error = Some(code);
                 telemetry.late_content_discarded = true;
-                let _ = self.store.record_terminal(&telemetry);
+                noted(self.store.record_terminal(&telemetry), "record_terminal");
                 self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
                 self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
                     lane: Lane::Live,
@@ -3824,7 +3762,7 @@ impl PostprocessCoordinator {
         if let Some(active) = self.active.get(call_id) {
             let canceled = active.cancel.cancel(reason);
             if canceled && let Some(boundary) = active.final_boundary.as_ref() {
-                let _ = self.store.abandon_final(boundary);
+                noted(self.store.abandon_final(boundary), "abandon_final");
             }
             return canceled;
         }
@@ -3833,12 +3771,17 @@ impl PostprocessCoordinator {
             .iter()
             .position(|queued| &queued.submission.request.call_id == call_id)
         {
-            let queued = self.queue.remove(index).expect("queue index exists");
+            let Some(queued) = self.queue.remove(index) else {
+                return false;
+            };
             self.finish_queued_canceled(&queued, reason);
             return true;
         }
         if let Some(awaiting) = self.awaiting_final_apply.remove(call_id) {
-            let _ = self.store.abandon_final(&awaiting.boundary);
+            noted(
+                self.store.abandon_final(&awaiting.boundary),
+                "abandon_final",
+            );
             return true;
         }
         false
@@ -3848,8 +3791,8 @@ impl PostprocessCoordinator {
         self.mark_final_group_applied(std::slice::from_ref(call_id))
     }
 
-    /// Validate every chunk fence before moving any journal row to Applied. Final chunking is
-    /// all-or-nothing; a stale member must not leave a partially-applied journal group.
+    // Check every chunk before moving any, because a stale one must not leave the group half
+    // applied.
     pub fn mark_final_group_applied(
         &mut self,
         call_ids: &[CallId],
@@ -3869,7 +3812,7 @@ impl PostprocessCoordinator {
                 .fence_controls_are_current(Lane::Final, &entry.application_fence)
         }) {
             for entry in &awaiting {
-                let _ = self.store.abandon_final(&entry.boundary);
+                noted(self.store.abandon_final(&entry.boundary), "abandon_final");
             }
             return Err(CoordinatorError::StaleApplication);
         }
@@ -3879,7 +3822,7 @@ impl PostprocessCoordinator {
             .collect::<Vec<_>>();
         self.store
             .mark_final_group_applied(&boundaries)
-            .map_err(|_| CoordinatorError::Store)
+            .map_err(CoordinatorError::Store)
     }
 
     pub fn mark_final_checkpointed(&mut self, call_id: &CallId) -> Result<(), CoordinatorError> {
@@ -3900,15 +3843,15 @@ impl PostprocessCoordinator {
                 .map(|entry| entry.boundary.clone())
                 .collect::<Vec<_>>()
         } else {
-            // A FilingCheckpoint can outlive the coordinator process. Recover its already-Applied journal
-            // boundaries by the content-free call ids and make acknowledgement retryable after restart.
+            // The checkpoint can outlive this process, so acknowledging has to work again after a
+            // restart.
             self.store
                 .recover_final_boundaries(call_ids)
-                .map_err(|_| CoordinatorError::Store)?
+                .map_err(CoordinatorError::Store)?
         };
         self.store
             .mark_final_group_checkpointed(&boundaries)
-            .map_err(|_| CoordinatorError::Store)?;
+            .map_err(CoordinatorError::Store)?;
         if let Some(entries) = awaiting {
             for entry in entries {
                 self.push_terminal_events(&entry.terminal, AccountingFinalityDto::Final);
@@ -3938,7 +3881,7 @@ impl PostprocessCoordinator {
         let record = self
             .store
             .recover_final(recording_id)
-            .map_err(|_| CoordinatorError::Store)?;
+            .map_err(CoordinatorError::Store)?;
         Ok(match record {
             None
             | Some(FinalRecoveryRecord {
@@ -4116,7 +4059,7 @@ impl PostprocessCoordinator {
                 );
                 active.cancel.cancel(CancellationReason::Deadline);
                 if let Some(boundary) = active.final_boundary.as_ref() {
-                    let _ = self.store.abandon_final(boundary);
+                    noted(self.store.abandon_final(boundary), "abandon_final");
                 }
             }
         }
@@ -4139,7 +4082,7 @@ impl PostprocessCoordinator {
             if matches(active.context.lane) {
                 active.cancel.cancel(reason);
                 if let Some(boundary) = active.final_boundary.as_ref() {
-                    let _ = self.store.abandon_final(boundary);
+                    noted(self.store.abandon_final(boundary), "abandon_final");
                 }
             }
         }
@@ -4150,7 +4093,10 @@ impl PostprocessCoordinator {
                 .cloned()
                 .collect::<Vec<_>>();
             for call_id in pending_live {
-                let _ = self.acknowledge_live_application(&call_id, Err(ErrorCode::Superseded));
+                noted(
+                    self.acknowledge_live_application(&call_id, Err(ErrorCode::Superseded)),
+                    "acknowledge_live_application",
+                );
             }
         }
         let mut retained = VecDeque::with_capacity(self.queue.len());
@@ -4192,8 +4138,9 @@ impl PostprocessCoordinator {
         else {
             return;
         };
-        let queued = self.queue.remove(index).expect("queue index exists");
-        self.finish_queued_failure(&queued, code);
+        if let Some(queued) = self.queue.remove(index) {
+            self.finish_queued_failure(&queued, code);
+        }
     }
 
     fn finish_queued_canceled(&mut self, queued: &QueuedCall, reason: CancellationReason) {
@@ -4203,7 +4150,7 @@ impl PostprocessCoordinator {
             .then(|| final_boundary(&queued.submission))
             .filter(|_| queued.final_prepared)
         {
-            let _ = self.store.abandon_final(&boundary);
+            noted(self.store.abandon_final(&boundary), "abandon_final");
         }
         let telemetry = self.telemetry_for_queued(
             queued,
@@ -4217,7 +4164,7 @@ impl PostprocessCoordinator {
             LatencyFields::default(),
             None,
         );
-        let _ = self.store.record_terminal(&telemetry);
+        noted(self.store.record_terminal(&telemetry), "record_terminal");
         self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
         self.finish_question_failure(&queued.submission.request.call_id, code, &telemetry);
     }
@@ -4228,8 +4175,12 @@ impl PostprocessCoordinator {
             .then(|| final_boundary(&queued.submission))
             .filter(|_| queued.final_prepared)
         {
-            let _ = self.store.abandon_final(&boundary);
+            noted(self.store.abandon_final(&boundary), "abandon_final");
         }
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "every code that isn't a stop is a failure"
+        )]
         let outcome = match code {
             ErrorCode::Timeout => TerminalOutcomeDto::Timeout,
             ErrorCode::Canceled => TerminalOutcomeDto::Canceled,
@@ -4248,7 +4199,7 @@ impl PostprocessCoordinator {
             LatencyFields::default(),
             None,
         );
-        let _ = self.store.record_terminal(&telemetry);
+        noted(self.store.record_terminal(&telemetry), "record_terminal");
         self.push_terminal_events(&telemetry, AccountingFinalityDto::Final);
         self.finish_question_failure(&queued.submission.request.call_id, code, &telemetry);
         self.push_event(CoordinatorEventDto::LaneState(LaneStateEventDto {
@@ -4338,7 +4289,10 @@ impl PostprocessCoordinator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate fact of the request, and no caller holds them grouped"
+    )]
     fn telemetry_for_queued(
         &self,
         queued: &QueuedCall,
@@ -4381,7 +4335,10 @@ impl PostprocessCoordinator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate fact of the request, and no caller holds them grouped"
+    )]
     fn telemetry_for_ticket(
         &self,
         ticket: &DispatchTicket,
@@ -4446,8 +4403,8 @@ impl PostprocessCoordinator {
 
     fn push_event(&mut self, event: CoordinatorEventDto) {
         if self.events.len() >= MAX_COORDINATOR_EVENTS {
-            // State/accounting events are repairable from snapshots/store. Keep the queue bounded rather than
-            // ever applying backpressure to row publication.
+            // These events can be rebuilt from snapshots, so drop the oldest rather than make row
+            // publication wait.
             self.events.pop_front();
         }
         self.events.push_back(event);
@@ -4529,7 +4486,8 @@ fn validate_output(
 ) -> Result<ValidatedOutput, ErrorCode> {
     match (submission.request.lane, output) {
         (Lane::Live | Lane::Final, ProviderOutput::Rewrite(output)) => {
-            let bytes = serde_json::to_vec(&output).map_err(|_| ErrorCode::MalformedOutput)?;
+            let bytes = serde_json::to_vec(&output)
+                .map_err(|error| noted_as(&error, ErrorCode::MalformedOutput))?;
             let validated: ValidatedRewrite = parse_and_validate_rewrite(
                 &bytes,
                 &submission.request.targets,
@@ -4538,15 +4496,15 @@ fn validate_output(
                     catalog_max_output_bytes: submission.catalog_max_output_bytes,
                 },
             )
-            .map_err(|_| ErrorCode::MalformedOutput)?;
+            .map_err(|error| noted_as(&error, ErrorCode::MalformedOutput))?;
             let rows = validated
                 .apply_to(&submission.request.targets)
-                .map_err(|_| ErrorCode::MalformedOutput)?;
+                .map_err(|error| noted_as(&error, ErrorCode::MalformedOutput))?;
             Ok(ValidatedOutput::Rewrite { rows })
         }
         (Lane::AdHocQuestion | Lane::PinnedQuestion, ProviderOutput::Question(question)) => {
-            let bytes =
-                serde_json::to_vec(&question.output).map_err(|_| ErrorCode::MalformedOutput)?;
+            let bytes = serde_json::to_vec(&question.output)
+                .map_err(|error| noted_as(&error, ErrorCode::MalformedOutput))?;
             let validated: ValidatedQuestion = parse_and_validate_question(
                 &bytes,
                 &submission.request.context,
@@ -4556,7 +4514,7 @@ fn validate_output(
                     .min(submission.catalog_max_output_bytes)
                     .min(MAX_VISIBLE_ASSISTANT_BYTES),
             )
-            .map_err(|_| ErrorCode::MalformedOutput)?;
+            .map_err(|error| noted_as(&error, ErrorCode::MalformedOutput))?;
             Ok(ValidatedOutput::Question {
                 answer: validated.answer().to_owned(),
                 cited_row_ids: validated.cited_row_ids().to_vec(),
@@ -4567,7 +4525,10 @@ fn validate_output(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate fact of the request, and no caller holds them grouped"
+)]
 fn estimate_cost(
     pricing: &dyn PricingCatalog,
     descriptor: &ProviderDescriptor,
@@ -4612,12 +4573,15 @@ fn cancellation_outcome(reason: CancellationReason) -> (TerminalOutcomeDto, Erro
             (TerminalOutcomeDto::Superseded, ErrorCode::Superseded)
         }
         CancellationReason::Deadline => (TerminalOutcomeDto::Timeout, ErrorCode::Timeout),
-        _ => (TerminalOutcomeDto::Canceled, ErrorCode::Canceled),
+        CancellationReason::Explicit
+        | CancellationReason::MasterDisabled
+        | CancellationReason::LaneDisabled
+        | CancellationReason::SessionEnded
+        | CancellationReason::Shutdown => (TerminalOutcomeDto::Canceled, ErrorCode::Canceled),
     }
 }
 
-/// Bounded hot-path handoff. Capture/live-ASR uses only `try_send`; the separate blocking barrier is reserved
-/// for the already-finished ASR/final boundary and cannot enter a capture callback.
+// Capture and live transcription may use only `try_send`.
 pub struct CoordinatorIngress {
     sender: SyncSender<HotPathCommand>,
 }
@@ -4639,8 +4603,9 @@ pub enum HotPathCommand {
         submission: Box<RequestSubmission>,
         watermark: TranscriptWatermark,
     },
-    /// Off-hot-path FIFO fence used after ASR is complete, before a final request snapshots the ledger.
-    Barrier { reply: Sender<()> },
+    Barrier {
+        reply: Sender<()>,
+    },
 }
 
 impl fmt::Debug for HotPathCommand {
@@ -4689,19 +4654,18 @@ impl CoordinatorIngress {
         })
     }
 
-    /// Wait until every earlier ingress item has been observed. This is intentionally blocking and may be
-    /// called only after capture/ASR is complete; the hot path above exposes `try_send` only.
+    // Blocks, so call it only after capture and transcription have finished.
     pub fn barrier(&self) -> Result<(), IngressError> {
         let (reply, receive) = std::sync::mpsc::channel();
         self.sender
             .send(HotPathCommand::Barrier { reply })
-            .map_err(|_| IngressError::Disconnected)?;
-        receive.recv().map_err(|_| IngressError::Disconnected)
+            .map_err(|std::sync::mpsc::SendError(_)| IngressError::Disconnected)?;
+        receive
+            .recv()
+            .map_err(|std::sync::mpsc::RecvError| IngressError::Disconnected)
     }
 }
 
-/// Bounded provider-event handoff for worker sinks. Workers may retry/coalesce off the hot path; this receiver
-/// is drained by the coordinator and cannot grow without bound.
 pub struct BoundedProviderEventSink {
     sender: SyncSender<ProviderEvent>,
 }
@@ -4715,9 +4679,11 @@ impl BoundedProviderEventSink {
 
 impl ProviderEventSink for BoundedProviderEventSink {
     fn emit(&self, event: ProviderEvent) {
-        // Provider workers are explicitly allowed to block off the capture/ASR path. A bounded blocking send
-        // preserves terminal usage instead of allocating an unbounded event queue.
-        let _ = self.sender.send(event);
+        // Workers may block, and a bounded send keeps the terminal usage without an unbounded
+        // queue.
+        if self.sender.send(event).is_err() {
+            tracing::debug!(target: "corti::hosted", "the coordinator stopped before a provider event");
+        }
     }
 }
 
@@ -4736,6 +4702,17 @@ pub fn drain_provider_events(
             Err(TryRecvError::Disconnected) => return Ok(drained),
         }
     }
+}
+
+fn noted<T, E: fmt::Display>(result: Result<T, E>, step: &'static str) {
+    if let Err(error) = result {
+        tracing::warn!(target: "corti::hosted", step, %error, "hosted bookkeeping step failed");
+    }
+}
+
+fn noted_as<C: fmt::Display>(cause: &impl fmt::Display, outcome: C) -> C {
+    tracing::warn!(target: "corti::hosted", %cause, %outcome, "hosted step failed");
+    outcome
 }
 
 #[cfg(test)]
@@ -5053,9 +5030,9 @@ mod tests {
                 ProcessEpoch(77),
                 Arc::new(clock.clone()),
                 Arc::new(DigestKey::new([77; 32])),
-                Box::new(FakePersistence(persistence.clone())),
-                Box::new(FakeStore(store.clone())),
-                Box::new(FakeProviders(providers.clone())),
+                Box::new(FakePersistence(Arc::clone(&persistence))),
+                Box::new(FakeStore(Arc::clone(&store))),
+                Box::new(FakeProviders(Arc::clone(&providers))),
                 pricing,
             );
             Self {
@@ -5098,8 +5075,6 @@ mod tests {
                 .unwrap();
         }
 
-        /// Most coordinator unit tests are about scheduling after provider preparation. Drive the injected
-        /// fake synchronously here; service-level tests exercise the real asynchronous worker boundary.
         fn dispatch_next(&mut self) -> DispatchOutcome {
             loop {
                 match self.coordinator.dispatch_next() {
@@ -5118,7 +5093,12 @@ mod tests {
                             queued.stage == QueueStage::Prepared
                                 && queued.eligible_at_micros <= self.clock.now()
                         }) => {}
-                    outcome => return outcome,
+                    outcome @ (DispatchOutcome::Ticket(_)
+                    | DispatchOutcome::CacheApply(_)
+                    | DispatchOutcome::Waiting
+                    | DispatchOutcome::Backpressured
+                    | DispatchOutcome::Failed { .. }
+                    | DispatchOutcome::Empty) => return outcome,
                 }
             }
         }
@@ -5214,8 +5194,10 @@ mod tests {
                 "fixture question",
                 false,
             )
+            .unwrap()
         } else {
             CanonicalPrompt::rewrite(&bank, "fixture steering", &context_rows, &target_rows)
+                .unwrap()
         };
         let request_key = RequestKey::derive(
             &DigestKey::new([9; 32]),
@@ -5327,10 +5309,10 @@ mod tests {
     }
 
     fn ticket(outcome: DispatchOutcome) -> DispatchTicket {
-        match outcome {
-            DispatchOutcome::Ticket(ticket) => ticket,
-            other => panic!("expected dispatch ticket, got {other:?}"),
-        }
+        let DispatchOutcome::Ticket(ticket) = outcome else {
+            panic!("expected dispatch ticket")
+        };
+        ticket
     }
 
     #[test]
@@ -5363,7 +5345,7 @@ mod tests {
             fresh
                 .coordinator
                 .apply_patch(ControlPatch::SetEgressAcknowledged(true)),
-            Err(ControlError::Persistence)
+            Err(ControlError::Persistence(ErrorCode::Cache))
         );
         assert!(!fresh.coordinator.control_snapshot().egress_acknowledged);
     }
@@ -5440,9 +5422,8 @@ mod tests {
             )
             .unwrap();
 
-        let apply = match harness.dispatch_next() {
-            DispatchOutcome::CacheApply(apply) => apply,
-            other => panic!("expected cache apply, got {other:?}"),
+        let DispatchOutcome::CacheApply(apply) = harness.dispatch_next() else {
+            panic!("expected cache apply")
         };
         assert!(apply.recovery_committed);
         assert!(harness.coordinator.application_is_current(&apply));
@@ -5610,7 +5591,6 @@ mod tests {
         harness.clock.advance(LIVE_DEBOUNCE_MICROS);
         let dispatched = ticket(harness.dispatch_next());
 
-        // Two newer batches land while the rewrite is in flight; they never invalidate it.
         let newer = row(2, "newer fixture phrase", 1_000, 2_000);
         harness
             .coordinator
@@ -5641,7 +5621,6 @@ mod tests {
             .unwrap();
         assert!(!harness.coordinator.live_work_pending());
 
-        // A new session generation still fences everything from the old one.
         let stale_fence = RequestFence {
             session_generation: harness
                 .coordinator
@@ -5686,15 +5665,14 @@ mod tests {
             .unwrap();
         harness.clock.advance(LIVE_DEBOUNCE_MICROS);
         let dispatched = ticket(harness.dispatch_next());
-        let apply = match harness.coordinator.complete(
+        let CompletionOutcome::Apply(apply) = harness.coordinator.complete(
             dispatched,
             Ok(terminal(
                 rewrite_output(&target, "fixture clean"),
                 complete_usage(),
             )),
-        ) {
-            CompletionOutcome::Apply(apply) => apply,
-            other => panic!("expected application boundary, got {other:?}"),
+        ) else {
+            panic!("expected application boundary")
         };
         let before_ack = harness.coordinator.take_events();
         assert!(!before_ack.iter().any(|event| matches!(
@@ -6556,9 +6534,12 @@ mod tests {
             .coordinator
             .take_events()
             .into_iter()
-            .filter_map(|event| match event {
-                CoordinatorEventDto::Accounting(event) => Some(event),
-                _ => None,
+            .filter_map(|event| {
+                if let CoordinatorEventDto::Accounting(event) = event {
+                    Some(event)
+                } else {
+                    None
+                }
             })
             .collect();
         assert!(
@@ -6665,9 +6646,12 @@ mod tests {
             .coordinator
             .take_events()
             .into_iter()
-            .filter_map(|event| match event {
-                CoordinatorEventDto::Notice(notice) => Some(notice),
-                _ => None,
+            .filter_map(|event| {
+                if let CoordinatorEventDto::Notice(notice) = event {
+                    Some(notice)
+                } else {
+                    None
+                }
             })
             .collect();
         assert_eq!(notices.len(), 1);
@@ -6874,7 +6858,6 @@ mod tests {
             ),
             Err(ErrorCode::PolicyBlocked)
         );
-        // Without this the pane fell through to "No selectable models returned", which is a different fact.
         let state = harness
             .coordinator
             .provider_states()

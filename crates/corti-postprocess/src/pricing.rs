@@ -1,4 +1,5 @@
 use std::fmt;
+use std::num::TryFromIntError;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
@@ -7,7 +8,6 @@ use crate::{BillingBasis, ModelId, ProviderId, SupportTier};
 
 const TOKEN_RATE_DENOMINATOR: u128 = 1_000_000;
 
-/// Nullable, nonnegative terminal usage normalized across providers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedUsage {
     pub input_tokens: Option<u64>,
@@ -31,7 +31,7 @@ impl NormalizedUsage {
     }
 }
 
-/// Signed provider values before normalization. Negative values are rejected, never clamped to zero.
+// A negative value is refused, never clamped to zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RawUsage {
     pub input_tokens: Option<i64>,
@@ -48,7 +48,10 @@ impl TryFrom<RawUsage> for NormalizedUsage {
     fn try_from(raw: RawUsage) -> Result<Self, Self::Error> {
         fn nonnegative(value: Option<i64>) -> Result<Option<u64>, PricingError> {
             value
-                .map(|value| u64::try_from(value).map_err(|_| PricingError::NegativeUsage))
+                .map(|value| {
+                    u64::try_from(value)
+                        .map_err(|TryFromIntError { .. }| PricingError::NegativeUsage)
+                })
                 .transpose()
         }
         Ok(Self {
@@ -62,7 +65,6 @@ impl TryFrom<RawUsage> for NormalizedUsage {
     }
 }
 
-/// Whether the normalized input count includes cached-read/write classes or is already uncached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputTokenAccounting {
@@ -70,7 +72,6 @@ pub enum InputTokenAccounting {
     ClassesDisjoint,
 }
 
-/// Whether a provider's output total already includes separately reported reasoning/thinking tokens.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputTokenAccounting {
@@ -79,7 +80,6 @@ pub enum OutputTokenAccounting {
     ClassesDisjoint,
 }
 
-/// Currency code constrained to three uppercase ASCII letters.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CurrencyCode(String);
 
@@ -125,7 +125,6 @@ impl<'de> Deserialize<'de> for CurrencyCode {
     }
 }
 
-/// Currency micros charged per one million tokens for each independently reported class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TariffRates {
     pub input_micros_per_million: Option<u64>,
@@ -142,14 +141,11 @@ pub struct Tariff {
     pub exact_model_id: ModelId,
     pub region: Option<String>,
     pub support_tier: SupportTier,
-    /// Inclusive UTC Unix millisecond boundary.
     pub effective_from_unix_ms: i64,
-    /// Exclusive UTC Unix millisecond boundary; `None` means open-ended within catalog validity.
     pub effective_until_unix_ms: Option<i64>,
     pub currency: CurrencyCode,
     pub input_accounting: InputTokenAccounting,
-    /// Provider-specific semantics prevent reasoning tokens from being charged twice when they are a subset
-    /// of the reported output total. Default preserves the conservative v1 interpretation for old catalogs.
+    // Keeps reasoning tokens from being charged twice when the output total already includes them.
     #[serde(default)]
     pub output_accounting: OutputTokenAccounting,
     pub rates: TariffRates,
@@ -256,11 +252,10 @@ impl Tariff {
         };
         u64::try_from(rounded)
             .map(Some)
-            .map_err(|_| PricingError::ArithmeticOverflow)
+            .map_err(|TryFromIntError { .. }| PricingError::ArithmeticOverflow)
     }
 }
 
-/// `Some((tokens, rate))` means priced; `None` means usage/tariff is incomplete.
 fn resolve_optional_class(
     tokens: Option<u64>,
     rate: Option<u64>,
@@ -281,7 +276,7 @@ fn required_rate(tokens: u64, rate: Option<u64>) -> Option<u64> {
     }
 }
 
-/// Exact matching inputs for the dispatch instant. No model or region fallback is permitted.
+// No fallback to another model or region.
 #[derive(Debug, Clone, Copy)]
 pub struct PricingQuery<'a> {
     pub provider: &'a ProviderId,
@@ -292,7 +287,6 @@ pub struct PricingQuery<'a> {
     pub billing_basis: BillingBasis,
 }
 
-/// Runtime-free pricing seam used by coordinators and deterministic fixtures.
 pub trait PricingCatalog: Send + Sync {
     fn estimate(
         &self,
@@ -306,7 +300,6 @@ pub struct TariffCatalog {
     pub version: String,
     pub source_url: String,
     pub retrieved_at_unix_ms: i64,
-    /// Last dispatch instant for which this reviewed catalog may be used.
     pub valid_until_unix_ms: i64,
     pub tariffs: Vec<Tariff>,
 }
@@ -358,7 +351,7 @@ impl PricingCatalog for TariffCatalog {
     }
 }
 
-/// Truthful normalized cost result. Constructors preserve null-vs-zero semantics.
+// An unknown cost stays null and never becomes zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostEstimate {
     billing_basis: BillingBasis,
@@ -417,7 +410,6 @@ impl CostEstimate {
         }
     }
 
-    /// Exact truthful label for one call. Unknown/subscription/local outcomes never render as zero.
     pub fn render(&self) -> String {
         match self.billing_basis {
             BillingBasis::IncludedSubscription => "Included subscription · cost unavailable".into(),
@@ -530,7 +522,7 @@ mod tests {
         let estimate = catalog()
             .estimate(query(&provider, &model), &usage)
             .unwrap();
-        // 600 uncached input * $2/M + 400 cached * $0.50/M + 200 output * $4/M.
+        // 600 uncached at $2/M, 400 cached at $0.50/M and 200 output at $4/M.
         assert_eq!(estimate.cost_micros(), Some(2_200));
         assert_eq!(estimate.render(), "Estimated $0.0022");
         assert_eq!(estimate.pricing_catalog_version(), Some("pricing-test-v1"));
@@ -551,13 +543,13 @@ mod tests {
         let mut includes = catalog();
         includes.tariffs[0].rates.reasoning_micros_per_million = Some(8_000_000);
         let included = includes.estimate(query(&provider, &model), &usage).unwrap();
-        // 75 ordinary output at $4/M + 25 reasoning at $8/M.
+        // 75 ordinary output at $4/M and 25 reasoning at $8/M.
         assert_eq!(included.cost_micros(), Some(500));
 
         let mut disjoint = includes;
         disjoint.tariffs[0].output_accounting = OutputTokenAccounting::ClassesDisjoint;
         let disjoint = disjoint.estimate(query(&provider, &model), &usage).unwrap();
-        // Vertex-style candidates and thoughts are separate classes: 100 output + 25 reasoning.
+        // Vertex reports thinking separately: 100 output and 25 reasoning.
         assert_eq!(disjoint.cost_micros(), Some(600));
     }
 

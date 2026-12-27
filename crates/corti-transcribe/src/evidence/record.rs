@@ -1,22 +1,12 @@
-//! Actual cleanup adapter. Existing decisions are consumed; no second legacy ledger is retained.
-//!
-//! New capture/candidate ownership is at most 16 MiB per admission, in addition to the retained
-//! ledger's 32 MiB default. The pre-existing decision payload is at most 16 MiB and is consumed:
-//! replacements/position traces move into their one new owner; duplicate legacy preimages are
-//! dropped. With at most 8192 rows/decisions per admitted stage, temporary ID/index/change vectors
-//! are below 4 MiB. One active text trace and its origin walk each have a 256 KiB limit. The
-//! conservative total allowance for new cleanup evidence allocations is 128 MiB; this includes
-//! admission/validation/growth scratch, but excludes the pre-existing cleanup algorithm's caller
-//! input/output, caller-owned rule data, allocator bookkeeping, and RSS. Exceeding an evidence
-//! bound seals evidence while the original cleanup pipeline still returns its ordinary output.
+// Running out of any evidence bound seals the evidence, and cleanup still returns its ordinary
+// output.
 
 use super::*;
 use crate::segment::{
     self, AudioEvidence, CleanupConfig, CleanupDecisions, CleanupStats, TextRule,
 };
 
-/// Bounds on each new capture/candidate and its row-ID/position scratch. These do not cap or discard
-/// the caller's transcript: when evidence cannot fit, cleanup still runs and the marker records it.
+// These bound the evidence and never the transcript.
 pub const MAX_CAPTURE_ROWS: usize = 8192;
 pub const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -35,10 +25,10 @@ pub struct RecordingIdentity {
 
 pub struct CleanupInput<'a> {
     pub origins: &'a [InputOrigin],
-    /// Exact retained parent outputs for CleanupAssembly; ASR inputs use None. Never a text join.
+    // `None` for recognition output; never matched by text.
     pub source_links: Option<&'a [ParentRow]>,
     pub carry: &'a [TranscriptSegment],
-    /// If available, the exact ordered row references from the earlier window. No text/time join.
+    // Exact references only, never matched by text or time.
     pub carry_links: Option<&'a [ParentRow]>,
     pub protected_input_indices: &'a [usize],
 }
@@ -144,7 +134,7 @@ impl Ledger {
             assembly.assembled_input.push(*link);
             assembly.output.push(link.row);
             let protected = inputs.protected_input_indices.contains(&index);
-            // Evidence cannot change the ordinary caller's protection flags or claim they ran.
+            // Evidence must not change the caller's protection or claim that it ran.
             if parent.protected_output.contains(&link.row) && !protected {
                 return Err(Error::InvalidLink);
             }
@@ -155,7 +145,6 @@ impl Ledger {
         group.stages.push(assembly);
         Ok((id, self.append(group)?))
     }
-    /// Borrow one retained stage and its explicit output/protection IDs; omitted stages are unavailable.
     pub fn stage(&self, id: InvocationId) -> Result<&Stage, Error> {
         self.groups()
             .iter()
@@ -163,7 +152,7 @@ impl Ledger {
             .find(|s| s.id == id)
             .ok_or(Error::Unavailable)
     }
-    /// Borrow the unique retained owner. This never reconstructs identity from text or time.
+    // Never rebuilt from text or time.
     pub fn row(&self, id: RowId) -> Result<&Row, Error> {
         self.groups()
             .iter()
@@ -208,8 +197,8 @@ impl Ledger {
         Ok(())
     }
 
-    // A returned error is transient caller state. Persist the missing suffix as well so a
-    // write/read cycle cannot make later windows appear to follow complete evidence.
+    // The error itself doesn't survive a restart, so record the gap too, or later windows would
+    // seem to follow complete evidence.
     pub(super) fn seal_recording_error<T>(
         &mut self,
         result: Result<T, Error>,
@@ -238,7 +227,7 @@ impl Ledger {
         if !origins.is_empty() && origins.len() != rows.len() {
             return Err(Error::InvalidLink);
         }
-        // Hash metadata is bounded before any clone, including invalid external identities.
+        // Bounded before anything is copied, invalid identities included.
         if [
             &info.identity.configuration_hash,
             &info.identity.model_hash,
@@ -284,9 +273,8 @@ impl Ledger {
         Ok((id, self.append(group)?))
     }
 
-    /// Run exactly the existing protected cleanup once, record original input before any removal,
-    /// then consume its bounded decisions. Evidence failure never substitutes or omits transcript.
-    #[allow(clippy::too_many_arguments)]
+    // Runs the cleanup once and records the input before anything is removed; a failure here never
+    // changes the transcript.
     pub fn cleanup(
         &mut self,
         info: RecordingIdentity,
@@ -451,7 +439,6 @@ impl Ledger {
                 }
                 pending_stages -= 1;
                 pending_decisions = pending_decisions.saturating_sub(selected_count);
-                // Continue consuming the same real pass list to keep omissions and IDs explicit.
                 current = next;
             }
             if entries.next().is_some() {
@@ -601,7 +588,6 @@ impl Ledger {
                     end: s.end,
                 }),
             });
-            // entry.originals are dropped here; their immutable owners already live in the ledger.
         }
         if pass == CleanupStage::Sort {
             invocation.output.extend_from_slice(input);
@@ -652,8 +638,7 @@ impl Ledger {
         self.append(group)
     }
 
-    /// Record all early inputs, including withheld rows, before consuming the actual EarlyEcho
-    /// decisions. Region ordinals are supplied by the caller and are never text/time lookup keys.
+    // Withheld rows are recorded as well, and before the decisions are consumed.
     pub fn early_echo(
         &mut self,
         info: RecordingIdentity,
@@ -664,8 +649,7 @@ impl Ledger {
         self.early_echo_with_context(info, all_inputs, origins, decisions, &[])
     }
 
-    /// The same consuming EarlyEcho adapter with exact retained comparison/carry row references.
-    /// These links come from the actual caller, never the decision's descriptive source times.
+    // The links come from the caller, never from the times in a decision.
     pub fn early_echo_with_context(
         &mut self,
         info: RecordingIdentity,

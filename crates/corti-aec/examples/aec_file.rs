@@ -1,21 +1,5 @@
-//! Audition tool for offline AEC.
-//!
-// `--passes` is retained as a no-op CLI flag for A/B parity with older invocations; the streaming path
-// ignores `AecConfig::passes` (ADR 0007). Allow the deprecation here so the audition tool still surfaces it.
+// Kept as a flag that does nothing, so old invocations still run.
 #![allow(deprecated)]
-//!
-//! ```text
-//! cargo run -p corti-aec --example aec_file -- path/to/recording.wav
-//! cargo run -p corti-aec --example aec_file -- --filter-len 8192 --mu 0.5 path/to/recording.wav
-//! ```
-//!
-//! Reads a 2-track WAV (ch0 = mic "me", ch1 = far-end tap "them"), cancels the speaker bleed on ch0 using
-//! ch1 as the reference, and writes `<stem>-clean.wav` (ch0 = cleaned mic, ch1 = raw tap). Prints the
-//! wall-clock time so you can confirm it runs far faster than real time, then A/B the channels with
-//! `afplay` (split with the `corti-coreaudio` `splitwav` example).
-//!
-//! Pass `--score` to also print echo suppression / near-end preservation metrics, or `--json` to print
-//! those metrics plus the true dB-ERLE as one machine-readable JSON line (for the corti-bench harness).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -46,8 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mic: Vec<f32> = samples.iter().step_by(2).copied().collect();
     let tap: Vec<f32> = samples.iter().skip(1).step_by(2).copied().collect();
 
-    // `--json` mode emits exactly one JSON line on stdout; keep the human-readable config/timing chatter
-    // off stdout so the JSON stays cleanly parseable. (Route it to stderr.)
+    // stdout carries exactly one JSON line in `--json` mode, so the chatter goes to stderr.
     macro_rules! info {
         ($($arg:tt)*) => {
             if json { eprintln!($($arg)*) } else { println!($($arg)*) }
@@ -81,8 +64,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if score || json {
         let s = corti_aec::score::score(&mic, &tap, &clean, spec.sample_rate);
-        // No clean near-end reference for an offline 2-track pair, so erle_db treats the scored span as
-        // echo-only (its documented `near_ref == None` assumption).
         let erle = erle_db(&mic, &clean, &tap, spec.sample_rate, None);
         if json {
             let scores = AecScores {

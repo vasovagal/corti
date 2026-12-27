@@ -1,66 +1,59 @@
-//! Bounded, off-HAL normalization of one capture epoch into the recording's fixed rate.
-//!
-//! Equal rates copy the original `f32` bits and have no lookahead. Changed rates use a Blackman
-//! windowed sinc: cutoff `0.45 * min(1, retained/source)` cycles per source frame, with source-frame
-//! radius `ceil(16 * max(1, source/retained))`. These are implementation choices, not a measured
-//! production-quality claim. Both rates are restricted to 8–192 kHz, bounding the radius to 384.
-//! The low-pass kernel avoids the unfiltered downsampling of simple linear interpolation; no native
-//! resampler or AEC implementation is involved.
-//!
-//! Counts come from [`FractionalFrameMapper`], independently of the filter's lookahead. Output frame
-//! `m` samples source position `m * source_rate / retained_rate`; positions use integer arithmetic,
-//! not an accumulated floating-point phase. Finishing emits exactly the outstanding count, with
-//! endpoint extension from this contiguous available segment, and never appends a filter tail.
-//! A gap flushes the preceding available segment, emits exact zeroes marked unavailable, and clears
-//! filter history. Construct a new normalizer for every epoch, including same-rate epoch changes.
-//!
-//! The writer must persist the epoch/loss facts before calling methods that emit dependent frames.
-//! It must plan whole consecutive loss runs, including runs spanning epochs, before filling them;
-//! this module additionally rejects a same-epoch consecutive gap over ten seconds. It neither owns
-//! a quality record nor certifies that any unavailable input was recovered. Downstream filters must
-//! retain the unavailable mask and zero those frames after filtering too.
+// Equal rates copy the original bits, NaNs included; changed rates low-pass with a windowed sinc so
+// downsampling can't alias.
 
 use std::fmt;
+use std::num::TryFromIntError;
 
-use crate::capture_accounting::{FractionalFrameMapper, MAX_LOSS_FILL_SECONDS};
+use thiserror::Error;
+
+use crate::capture_accounting::{AccountingError, FractionalFrameMapper, MAX_LOSS_FILL_SECONDS};
 
 pub const MIN_NORMALIZATION_RATE_HZ: u32 = 8_000;
 pub const MAX_NORMALIZATION_RATE_HZ: u32 = 192_000;
 pub const MAX_NORMALIZATION_CHANNELS: usize = 64;
 pub const MAX_NORMALIZATION_RADIUS: usize = 384;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum NormalizationError {
+    #[error("capture normalization rate outside 8–192 kHz")]
     InvalidRate,
+    #[error("capture normalization channel count outside 1–64")]
     InvalidChannels,
+    #[error("capture normalization PCM has an incomplete frame")]
     InvalidPcmShape,
+    #[error("capture normalization received nonfinite changed-rate PCM")]
     NonFiniteSample,
+    #[error("capture normalization cannot represent a finite output sample")]
     NonFiniteOutput,
+    #[error("capture normalization arithmetic overflow")]
     ArithmeticOverflow,
+    #[error("capture normalization gap exceeds ten seconds; epoch required")]
     GapNeedsEpoch,
+    #[error("capture normalization epoch is already finished")]
     Finished,
+    #[error("capture normalization stopped after an emission failure")]
     Failed,
 }
 
-impl fmt::Display for NormalizationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::InvalidRate => "capture normalization rate outside 8–192 kHz",
-            Self::InvalidChannels => "capture normalization channel count outside 1–64",
-            Self::InvalidPcmShape => "capture normalization PCM has an incomplete frame",
-            Self::NonFiniteSample => "capture normalization received nonfinite changed-rate PCM",
-            Self::NonFiniteOutput => {
-                "capture normalization cannot represent a finite output sample"
-            }
-            Self::ArithmeticOverflow => "capture normalization arithmetic overflow",
-            Self::GapNeedsEpoch => "capture normalization gap exceeds ten seconds; epoch required",
-            Self::Finished => "capture normalization epoch is already finished",
-            Self::Failed => "capture normalization stopped after an emission failure",
-        })
+impl From<TryFromIntError> for NormalizationError {
+    fn from(_: TryFromIntError) -> Self {
+        Self::ArithmeticOverflow
     }
 }
 
-impl std::error::Error for NormalizationError {}
+impl From<AccountingError> for NormalizationError {
+    fn from(error: AccountingError) -> Self {
+        match error {
+            AccountingError::InvalidFormat => Self::InvalidRate,
+            AccountingError::InvalidCapacity
+            | AccountingError::EmptyCallback
+            | AccountingError::ArithmeticOverflow
+            | AccountingError::EpochIdExhausted
+            | AccountingError::AdmissionNotDrained
+            | AccountingError::Stopped => Self::ArithmeticOverflow,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum NormalizationFailure<E> {
@@ -71,6 +64,18 @@ pub enum NormalizationFailure<E> {
 impl<E> From<NormalizationError> for NormalizationFailure<E> {
     fn from(error: NormalizationError) -> Self {
         Self::Normalization(error)
+    }
+}
+
+impl<E> From<TryFromIntError> for NormalizationFailure<E> {
+    fn from(error: TryFromIntError) -> Self {
+        Self::Normalization(error.into())
+    }
+}
+
+impl<E> From<AccountingError> for NormalizationFailure<E> {
+    fn from(error: AccountingError) -> Self {
+        Self::Normalization(error.into())
     }
 }
 
@@ -92,11 +97,6 @@ impl<E: std::error::Error + 'static> std::error::Error for NormalizationFailure<
     }
 }
 
-/// Fixed-capacity PCM storage and constant-size counters for one capture epoch.
-///
-/// Worst-case PCM history is `(2 * 384 + 2) * 64 * sizeof(f32)` = 197,120 bytes. The first frame,
-/// output frame and f64 accumulators add 1,024 bytes at 64 channels. Storage does not grow with
-/// input chunk size or recording duration; callbacks receive one retained frame at a time.
 pub struct CaptureRateNormalizer {
     source_rate_hz: u32,
     retained_rate_hz: u32,
@@ -145,8 +145,7 @@ impl CaptureRateNormalizer {
             channels,
             radius,
             cutoff: 0.45 * (f64::from(retained_rate_hz) / f64::from(source_rate_hz)).min(1.0),
-            mapper: FractionalFrameMapper::new(source_rate_hz, retained_rate_hz)
-                .map_err(|_| NormalizationError::InvalidRate)?,
+            mapper: FractionalFrameMapper::new(source_rate_hz, retained_rate_hz)?,
             emitted_frames: 0,
             history: vec![0.0; history_frames * channels],
             history_head: 0,
@@ -166,7 +165,6 @@ impl CaptureRateNormalizer {
         self.mapper.source_frames()
     }
 
-    /// Total allocated retained-frame count, including frames still awaiting lookahead.
     pub fn retained_frames(&self) -> u64 {
         self.mapper.retained_frames()
     }
@@ -183,19 +181,14 @@ impl CaptureRateNormalizer {
         self.retained_frames() - self.emitted_frames
     }
 
-    /// A changed-rate output waits until `floor(source_position) + radius` has arrived.
-    /// The initial frame therefore needs at most `radius + 1` source frames; identity needs one.
+    // A changed rate waits for `radius` more source frames, so its first output is late by that
+    // much.
     pub fn lookahead_source_frames(&self) -> usize {
         self.radius
     }
 
-    /// Accept whole interleaved frames. The callback's boolean is `true` only for unavailable PCM.
-    ///
-    /// Shape, changed-rate finiteness and total count overflow are checked before admitting input.
-    /// Equal rates preserve every input bit, including signed zero and any nonfinite payload;
-    /// this bypass deliberately does not sanitize capture PCM. Changed-rate interpolation rejects
-    /// nonfinite input, and fails if a finite f64 result would overflow f32 instead of clipping it.
-    /// After a sink or interpolation failure, this normalizer cannot be reused.
+    // Equal rates deliberately don't sanitize the PCM, and a normalizer can't be reused after a
+    // sink fails.
     pub fn push<E>(
         &mut self,
         interleaved: &[f32],
@@ -208,14 +201,11 @@ impl CaptureRateNormalizer {
         if self.radius != 0 && interleaved.iter().any(|sample| !sample.is_finite()) {
             return Err(NormalizationError::NonFiniteSample.into());
         }
-        let frames = u64::try_from(interleaved.len() / self.channels)
-            .map_err(|_| NormalizationError::ArithmeticOverflow)?;
+        let frames = u64::try_from(interleaved.len() / self.channels)?;
         self.checked_mapping(frames)?;
         for frame in interleaved.chunks_exact(self.channels) {
             let source_index = self.source_frames();
-            self.mapper
-                .push(1)
-                .map_err(|_| NormalizationError::ArithmeticOverflow)?;
+            self.mapper.push(1)?;
             self.consecutive_gap_frames = 0;
             if self.radius == 0 {
                 self.output.copy_from_slice(frame);
@@ -228,12 +218,7 @@ impl CaptureRateNormalizer {
         Ok(())
     }
 
-    /// Advance through unavailable source frames, preserving the mapper's fractional remainder.
-    /// All emitted gap frames are exact positive zero and have the unavailable flag set.
-    ///
-    /// This flushes preceding available PCM before emitting the gap. Consecutive calls are combined
-    /// for the ten-second cap. A rejected gap admits no input and emits nothing; use a new mapped
-    /// epoch for a larger run, after planning its entire duration in the writer.
+    // Consecutive calls share one ten-second cap; a longer run needs a new epoch.
     pub fn gap<E>(
         &mut self,
         source_frames: u64,
@@ -262,8 +247,7 @@ impl CaptureRateNormalizer {
         Ok(())
     }
 
-    /// Flush exactly the remaining allocated frames using this segment's endpoint extension.
-    /// The following epoch must use a fresh normalizer; this method admits no synthetic source time.
+    // The next epoch needs a fresh normalizer.
     pub fn finish<E>(
         &mut self,
         mut emit: impl FnMut(&[f32], bool) -> Result<(), E>,
@@ -290,9 +274,7 @@ impl CaptureRateNormalizer {
         source_frames: u64,
     ) -> Result<FractionalFrameMapper, NormalizationError> {
         let mut mapper = self.mapper;
-        mapper
-            .push(source_frames)
-            .map_err(|_| NormalizationError::ArithmeticOverflow)?;
+        mapper.push(source_frames)?;
         Ok(mapper)
     }
 
@@ -307,7 +289,7 @@ impl CaptureRateNormalizer {
         self.history[slot * self.channels..(slot + 1) * self.channels].copy_from_slice(frame);
         if self.history_len == capacity {
             self.history_head = (self.history_head + 1) % capacity;
-            // A checked mapper push already established that this source frame is representable.
+            // The checked mapper push already proved that this frame count fits.
             self.history_start += 1;
         } else {
             self.history_len += 1;
@@ -324,8 +306,8 @@ impl CaptureRateNormalizer {
     fn source_position(&self) -> (u64, f64) {
         let numerator = u128::from(self.emitted_frames) * u128::from(self.source_rate_hz);
         let rate = u128::from(self.retained_rate_hz);
-        // Called only while emitted_frames < floor(source_frames * retained/source), so the
-        // quotient is bounded by source_frames and fits u64 even at the end of a long recording.
+        // Emitted frames stay below the mapped total, so the quotient fits u64 however long the
+        // recording is.
         (
             (numerator / rate) as u64,
             (numerator % rate) as f64 / f64::from(self.retained_rate_hz),
@@ -414,7 +396,7 @@ impl CaptureRateNormalizer {
             self.failed = true;
             return Err(NormalizationFailure::Sink(error));
         }
-        // Emission is bounded by the already checked mapper quota, including the identity path.
+        // The mapper's checked quota already bounds this.
         self.emitted_frames += 1;
         Ok(())
     }
@@ -590,8 +572,6 @@ mod tests {
         }
         let low = rms(1_000.0);
         let high = rms(12_000.0);
-        // This isolates an alias-prone tone well above the retained Nyquist frequency. It is not a
-        // speech/ASR benchmark or a general passband/stopband guarantee across every supported rate.
         assert!(low > 0.69 && low < 0.72, "1 kHz RMS {low}");
         assert!(high < 0.005, "12 kHz RMS {high}");
     }
@@ -659,7 +639,7 @@ mod tests {
         let mut first = Vec::new();
         previous.push(&[1.0], collect(&mut first)).unwrap();
         previous.finish(collect(&mut first)).unwrap();
-        assert!(first.is_empty()); // floor(1 * 44_100 / 48_000); no invented tail frame.
+        assert!(first.is_empty());
         let mut next = CaptureRateNormalizer::new(44_100, 48_000, 1).unwrap();
         let mut second = Vec::new();
         next.push(&[0.0; 100], collect(&mut second)).unwrap();

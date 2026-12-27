@@ -1,24 +1,7 @@
-//! Shared reconciliation helpers: turn timestamped words into a [`DiarizedTranscript`]'s segments.
-//!
-//! Both backends produce per-word timing and need the same downstream shaping:
-//! - group one speaker's words into pause-split utterances
-//!   ([`words_to_segments`](crate::segment::words_to_segments)),
-//! - merge multiple speakers onto one timeline ([`merge_by_time`](crate::segment::merge_by_time)),
-//! - and, for the local backend, attribute far-end words to diarization turns and segment them in one pass
-//!   ([`diarize_words`](crate::segment::diarize_words)).
-//!
-//! [`cleanup`](crate::segment::cleanup) then runs on that merged timeline: the one place in corti where the
-//! two capture channels can see each other, so cross-channel echo, fragmentation and backchannels are
-//! removed before anything downstream (note, LLM tier) sees a row.
-//!
-//! The AWS backend feeds channel-identified words (ch0 = me, ch1 = them); the local backend feeds Parakeet
-//! words (ch0 = me) plus ch1 words attributed to pyannote speaker turns.
-
 use std::collections::BTreeSet;
 
 use corti_core::{Speaker, TranscriptSegment};
 
-/// A single recognized word with absolute timestamps (seconds from the start of the recording).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Word {
     pub start: f64,
@@ -26,9 +9,6 @@ pub struct Word {
     pub text: String,
 }
 
-/// The actual rendered rows and ranges emitted by the same word loop. Ranges index the source
-/// formed by joining nonempty words with single spaces. None means the bounded trace is unavailable;
-/// rendered transcript output is still complete. Content deliberately has no Debug/Clone.
 /// ```compile_fail
 /// fn requires_debug<T: std::fmt::Debug>() {}
 /// requires_debug::<corti_transcribe::segment::SegmentedRows>();
@@ -96,7 +76,6 @@ impl RangeTrace {
     }
 }
 
-/// A diarization speaker turn (seconds), labelled with the display name to attribute overlapping words to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpeakerTurn {
     pub start: f64,
@@ -104,22 +83,16 @@ pub struct SpeakerTurn {
     pub label: String,
 }
 
-/// Start a new segment when the gap between consecutive words exceeds this (seconds), so a speaker's
-/// stream breaks into readable utterances rather than one run-on blob. (Matches the AWS backend's
-/// historical 1.5 s split.)
+// Shared by both backends so they split alike.
 pub const SEGMENT_GAP: f64 = 1.5;
 
-/// Whether `word` continues a region that ended at `prev_end` rather than opening a new one. The single
-/// definition of the pause split, shared by [`words_to_segments`] and [`split_regions`]. A non-comparable
-/// timestamp continues nothing, so it breaks the region rather than silently extending it.
+// The one definition of the pause split; a NaN time breaks the region rather than extending it.
 fn continues_region(prev_end: f64, word: &Word, gap: f64) -> bool {
     word.start - prev_end <= gap
 }
 
-/// Split one speaker's time-ordered `words` into the groups [`words_to_segments`] would render as one
-/// segment each — the same pause rule, without committing to a speaker or to rendered text. The live path
-/// needs the words themselves: it decides region by region whether to publish or withhold, and a withheld
-/// region is published later with its original words and timestamps.
+// Must split where `words_to_segments` does, because the live path may publish a withheld region
+// later.
 pub fn split_regions(words: &[Word], gap: f64) -> Vec<Vec<Word>> {
     let mut out: Vec<Vec<Word>> = Vec::new();
     for w in words.iter().filter(|w| !w.text.is_empty()) {
@@ -131,19 +104,15 @@ pub fn split_regions(words: &[Word], gap: f64) -> Vec<Vec<Word>> {
     out
 }
 
-/// The end timestamp of a non-empty region (its last word's end).
 fn region_end(region: &[Word]) -> f64 {
     region.last().map_or(f64::NAN, |w| w.end)
 }
 
-/// Group one speaker's time-ordered `words` into [`TranscriptSegment`]s, starting a new segment on a pause
-/// longer than `gap`. Words are joined with single spaces (punctuation should already be glued onto the
-/// word by the caller). Empty words are skipped; empty input yields no segments.
+// Punctuation must already be attached to its word.
 pub fn words_to_segments(words: &[Word], speaker: Speaker, gap: f64) -> Vec<TranscriptSegment> {
     words_to_segments_impl(words, speaker, gap, false).segments
 }
 
-/// Optional bounded lineage emitted by the actual grouping loop, without another grouping pass.
 pub fn words_to_segments_with_ranges(words: &[Word], speaker: Speaker, gap: f64) -> SegmentedRows {
     words_to_segments_impl(words, speaker, gap, true)
 }
@@ -192,18 +161,13 @@ fn words_to_segments_impl(
     }
 }
 
-/// Merge segments from multiple speakers into one timeline, sorted by start time. `total_cmp` keeps it
-/// panic-free on any odd NaN.
+// `total_cmp` can't panic on a NaN.
 pub fn merge_by_time(mut segments: Vec<TranscriptSegment>) -> Vec<TranscriptSegment> {
     segments.sort_by(|a, b| a.start.total_cmp(&b.start));
     segments
 }
 
-/// Attribute each time-ordered word to the diarization turn it overlaps most, then segment in a single
-/// pass: start a new segment whenever the attributed speaker changes **or** the pause exceeds `gap`. The
-/// result is already a merged, time-ordered timeline of far-end speakers (each labelled
-/// [`Speaker::Other`]). A word overlapping no turn takes the nearest turn's label; with no turns at all,
-/// every word is attributed to `fallback_label`.
+// A word outside every turn takes the nearest turn's label.
 pub fn diarize_words(
     words: &[Word],
     turns: &[SpeakerTurn],
@@ -213,7 +177,6 @@ pub fn diarize_words(
     diarize_words_impl(words, turns, gap, fallback_label, false).segments
 }
 
-/// Optional bounded lineage emitted by the actual speaker-attribution loop, without rerunning it.
 pub fn diarize_words_with_ranges(
     words: &[Word],
     turns: &[SpeakerTurn],
@@ -269,13 +232,10 @@ fn diarize_words_impl(
     }
 }
 
-/// The label of the turn a word overlaps most; ties/no-overlap fall back to the nearest turn (by the gap
-/// between the word's midpoint and the turn), and no turns at all yields `fallback`.
 fn best_turn_label(w: &Word, turns: &[SpeakerTurn], fallback: &str) -> String {
     if turns.is_empty() {
         return fallback.to_string();
     }
-    // Prefer the turn with the largest temporal overlap.
     let best_overlap = turns
         .iter()
         .max_by(|a, b| overlap(w, a).total_cmp(&overlap(w, b)));
@@ -284,7 +244,6 @@ fn best_turn_label(w: &Word, turns: &[SpeakerTurn], fallback: &str) -> String {
     {
         return t.label.clone();
     }
-    // No overlap with any turn → nearest turn to the word's midpoint.
     let mid = (w.start + w.end) / 2.0;
     turns
         .iter()
@@ -293,12 +252,10 @@ fn best_turn_label(w: &Word, turns: &[SpeakerTurn], fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// Seconds of temporal overlap between a word and a turn (0 if disjoint).
 fn overlap(w: &Word, t: &SpeakerTurn) -> f64 {
     (w.end.min(t.end) - w.start.max(t.start)).max(0.0)
 }
 
-/// Distance (seconds) from a time point to a turn interval (0 if inside).
 fn turn_distance(t: f64, turn: &SpeakerTurn) -> f64 {
     if t < turn.start {
         turn.start - t
@@ -309,41 +266,18 @@ fn turn_distance(t: f64, turn: &SpeakerTurn) -> f64 {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------
-// Deterministic segment cleanup (#149; #107 mitigation #5)
-// ---------------------------------------------------------------------------------------------------
-//
-// Two defects survive ASR and cannot be fixed downstream: the LLM post-processing tier is contractually
-// forbidden from dropping or reordering rows (`corti-postprocess`), and the two capture channels never see
-// each other before [`merge_by_time`]. So the fix belongs here, on the merged timeline:
-//
-// 1. **Cross-channel echo.** Residual speaker bleed the AEC could not remove is decoded as a short "Me"
-//    utterance sitting inside far-end speech, 1–6 s after the far end said the same words (issue #107).
-// 2. **Fragmentation and backchannels.** `words_to_segments` only joins word gaps ≤ [`SEGMENT_GAP`], so an
-//    utterance with a longer breath break becomes several one- and two-word rows, and pure "Yeah." rows
-//    over the other side's speech add nothing to a transcript.
-//
-// Everything here is deterministic text/timing arithmetic — no audio, no model, no confidence score (the
-// local backend exposes none). Filler and stutter removal (#154) is a per-segment token walk, and the
-// learned lexicon is applied through the [`TextRule`] seam so this crate never depends on it.
+// This can't be left to later steps: post-processing may not drop or reorder rows, and the channels
+// meet only on this merged timeline.
 
-/// Version of the [`cleanup`] rule set, recorded in a note's `corti.configuration.segment_cleanup`
-/// provenance. Bump it whenever a pass's behavior changes, so an old note is never read as if it had
-/// today's rules; the individual thresholds are recorded alongside it and are not part of this number.
-///
-/// - 2: echo → merge → backchannel.
-/// - 3: sort by start first (#157), then echo → merge → backchannel → fillers/stutters (#154) → lexicon.
-/// - 4: acoustic-only mic echo deletion with critical-word protection and bounded decisions (#161).
+// Raise it whenever a pass changes, because notes record it; the thresholds are recorded
+// separately.
 pub const CLEANUP_RULES_VERSION: u32 = 4;
 
-/// A deterministic text substitution applied to every surviving segment after the structural passes —
-/// the learned correction lexicon in practice. Implementations return `Some(new_text)` only when
-/// something changed, and must be idempotent (applying the result again changes nothing).
+// Must return the same text when applied to its own output.
 pub trait TextRule {
     fn apply(&self, text: &str) -> Option<String>;
 
-    /// Additive trace seam. Legacy implementations keep their output and explicitly mark missing
-    /// positional/rule evidence; callers must never invent a winning rule ID from a dry run.
+    // The default reports its evidence as missing; callers must never guess which rule applied.
     fn apply_traced(&self, text: &str) -> TracedText {
         let replacement = self.apply(text);
         let mut edits = PositionedEdits::default();
@@ -360,31 +294,18 @@ pub use trace::{
     ByteSpan, EditKind, PositionedEdits, TEXT_TRACE_BYTES, TextEdit, TraceGap, TracedText,
 };
 
-/// Tuning for [`cleanup`]. Defaults are the shipping values; the app persists them under `[cleanup]` in
-/// `config.toml` and overrides them with `CORTI_CLEANUP_*`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CleanupConfig {
-    /// Run the cross-channel echo pass.
     pub echo_drop: bool,
-    /// How long after a far-end utterance *starts* its echo may still be decoded on the other channel.
+    // Counted from the start of the far-end speech.
     pub echo_window_seconds: f64,
-    /// Fraction of a segment's content tokens that must also appear in the candidate source before the
-    /// segment becomes a text-match candidate (segments of three or more content tokens). A candidate
-    /// alone never authorizes deletion.
+    // A match alone never permits a deletion.
     pub echo_containment: f64,
-    /// Largest silence (seconds) between two consecutive same-speaker segments that is still merged into
-    /// one utterance. Non-positive disables the merge pass.
+    // Zero or less turns merging off.
     pub merge_gap_seconds: f64,
-    /// Run the backchannel pass ("Yeah." over the other side's speech).
     pub drop_backchannels: bool,
-    /// How far (dB) a mic span's energy may exceed the AEC's echo estimate for that same span and still be
-    /// judged "this was mostly echo". Only consulted when [`cleanup_with_evidence`] is given an
-    /// [`AudioEvidence`] accessor; a very negative value switches echo deletion off while retaining
-    /// text-match decisions.
+    // Used only with audio evidence; a very negative value turns echo deletion off.
     pub echo_audio_margin_db: f32,
-    /// Strip marked filler noises (`um`, `uh`, `ah`, `er`, `hmm`) and collapse repeated words and bigrams
-    /// (`the the` → `the`, `I think I think` → `I think`) in every surviving segment, repairing the
-    /// sentence start and a dangling comma afterwards (#154). A segment left empty is dropped.
     pub strip_fillers: bool,
 }
 
@@ -392,63 +313,46 @@ impl Default for CleanupConfig {
     fn default() -> Self {
         Self {
             echo_drop: true,
-            // Measured echo lag on real captures is 1–6 s (#107); the window is the outer bound, not a
-            // typical value, because containment still has to hold.
+            // Measured lag is 1 to 6 seconds, so this is the outer bound.
             echo_window_seconds: 6.0,
             echo_containment: 0.7,
-            // Longer than SEGMENT_GAP (1.5 s) — every fragment visible in a note already has a gap above
-            // it — but short enough that a genuine new utterance after a real pause stays its own row.
+            // Longer than `SEGMENT_GAP`, since every visible break already exceeds that, but short
+            // enough to keep a real new utterance apart.
             merge_gap_seconds: 2.5,
             drop_backchannels: true,
-            // Real captures top out around 10.6 dB ERLE (#107), so a mic block that is genuinely nothing
-            // but residual echo sits *below* the echo estimate, not above it. +3 dB leaves room for the
-            // estimate being one block stale without admitting a span that carries real near-end speech.
+            // Pure residual echo sits below the estimate; the margin allows for an estimate one
+            // block old.
             echo_audio_margin_db: 3.0,
-            // The largest single noise source in the corpus (#154: ~30 fillers and ~15 stutters per
-            // thousand words) and the cheapest rule to apply, so it ships on.
             strip_fillers: true,
         }
     }
 }
 
 impl CleanupConfig {
-    /// True when no pass would run, so callers can skip [`cleanup`] entirely and record `"off"` in
-    /// provenance rather than a set of inert knobs. A [`TextRule`] handed to [`cleanup_with_rules`]
-    /// still runs regardless.
+    // A `TextRule` still runs even then.
     pub fn is_noop(&self) -> bool {
         let merge_off = self.merge_gap_seconds <= 0.0 || self.merge_gap_seconds.is_nan();
         !self.echo_drop && !self.drop_backchannels && merge_off && !self.strip_fillers
     }
 }
 
-/// What [`cleanup`] changed. Only counts, safe to log without transcript content. Version 4 retains the
-/// old text-deletion counters for source compatibility; they remain zero.
+// Counts only, so it is safe to log.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CleanupStats {
-    /// Legacy text-only mic deletion count; always zero under version 4.
+    // Always zero since rules version 4.
     pub echo_dropped_me: usize,
-    /// Legacy text-only far-end deletion count; always zero under version 4.
+    // Always zero since rules version 4.
     pub echo_dropped_them: usize,
-    /// Segments absorbed into the preceding same-speaker segment.
     pub merged: usize,
-    /// Backchannel segments dropped over the other side's speech.
     pub backchannels_dropped: usize,
-    /// `Me` segments dropped by the **audio** echo rule — the AEC said the mic block was mostly echo — of
-    /// which the text rules would have kept some. A subset of nothing else: these are counted here and not
-    /// in [`echo_dropped_me`](Self::echo_dropped_me), so the two signals stay separable in a sweep.
+    // Counted apart from the text rules so the two signals can be compared.
     pub echo_dropped_audio: usize,
-    /// Filler tokens removed by the filler pass (#154); a segment emptied by it counts its tokens here
-    /// and is dropped.
     pub fillers_removed: usize,
-    /// Repeated words and bigrams collapsed by the filler pass.
     pub stutters_collapsed: usize,
-    /// Segments changed by the [`TextRule`] (the lexicon).
     pub lexicon_applied: usize,
 }
 
 impl CleanupStats {
-    /// Total segments removed or absorbed plus tokens and rows rewritten — zero means the transcript
-    /// came through untouched.
     pub fn changed(&self) -> usize {
         self.echo_dropped_me
             + self.echo_dropped_them
@@ -461,31 +365,20 @@ impl CleanupStats {
     }
 }
 
-/// What the acoustic echo canceller measured over one span of the **cleaned** mic timeline — the same
-/// timeline a [`TranscriptSegment`]'s `start`/`end` are on.
-///
-/// This crate deliberately does **not** depend on `corti-aec`: transcription must not pull in a DSP crate,
-/// and the AWS backend has no canceller at all. The caller (the app's live loop, or the batch path reading
-/// a `-aec-stats.json` sidecar) folds `corti_aec::SpanStats` into this four-field summary.
+// Restated here because transcription must not depend on the signal-processing crate, and the AWS
+// backend has no canceller.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpanEvidence {
-    /// Mean block mic energy over the span, in dB.
     pub mic_db: f32,
-    /// Mean block energy of the echo estimate the canceller subtracted over the span, in dB.
     pub echo_estimate_db: f32,
-    /// Fraction of the span's blocks in which the adaptation gate fired (the canceller judged the near end
-    /// to dominate and froze its filter update).
     pub double_talk_fraction: f32,
-    /// How many canceller blocks the span covers. Zero means "no measurement", which is not the same as
-    /// "measured silence" — see [`cleanup_with_evidence`].
+    // Zero means no measurement, which isn't the same as silence.
     pub blocks: usize,
 }
 
-/// Accessor handed to [`cleanup_with_evidence`]: given `(start, end)` in seconds on the transcript
-/// timeline, the canceller's summary for that span, or `None` where nothing was recorded.
 pub type AudioEvidence<'a> = &'a dyn Fn(f64, f64) -> Option<SpanEvidence>;
 
-/// Conservative echo policy shared by batch cleanup and live early-drop. Text alone never deletes.
+// Shared by the batch and live paths; text alone never deletes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EchoVerdict {
     #[default]
@@ -495,7 +388,6 @@ pub enum EchoVerdict {
     DropAcoustic,
 }
 
-/// Content-free source attribution. Times are on the same recording timeline as the subject.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EchoSource {
     pub me: bool,
@@ -503,7 +395,6 @@ pub struct EchoSource {
     pub end: f64,
 }
 
-/// An echo verdict and the source that explains it (critical match, suspected match, or overlap).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct EchoAssessment {
     pub verdict: EchoVerdict,
@@ -531,9 +422,8 @@ pub enum CleanupReason {
     TextRule,
 }
 
-/// One reversible stage decision. Indices refer to this stage's input sequence, not the original
-/// recording's sequence; EarlyEcho uses the caller's monotonically increasing region index.
-/// Original/replacement rows preserve exact text, speaker, and span. No Debug: this contains text.
+// Indices refer to this stage's input, except that `EarlyEcho` uses the caller's region number; no
+// `Debug` because it holds text.
 #[derive(PartialEq)]
 pub struct CleanupDecision {
     pub stage: CleanupStage,
@@ -546,7 +436,7 @@ pub struct CleanupDecision {
     pub edits: PositionedEdits,
 }
 
-// Preserve the legacy decision API; new evidence/trace owners deliberately have no Clone API.
+// Kept for the older decision API; the newer evidence types have no `Clone` on purpose.
 impl Clone for CleanupDecision {
     fn clone(&self) -> Self {
         Self {
@@ -562,12 +452,10 @@ impl Clone for CleanupDecision {
     }
 }
 
-/// Maximum retained decision payload, including row/record metadata and owned text/speaker bytes.
-/// This is a logical payload cap, excluding allocator bookkeeping and transient cleanup output.
+// Excludes the allocator's own bookkeeping.
 pub const CLEANUP_DECISION_BYTES: usize = 16 * 1024 * 1024;
 
-/// Bounded, content-bearing decisions. Overflow omits whole records and increments `omitted`;
-/// it never changes cleanup output. Append enforces the same cap across multiple live windows.
+// Overflow drops whole records and counts them, and never changes the cleaned text.
 #[derive(Clone, Default)]
 pub struct CleanupDecisions {
     entries: Vec<CleanupDecision>,
@@ -593,7 +481,6 @@ impl CleanupDecisions {
         self.entries
     }
 
-    /// Move the existing owners into evidence; retain the upstream omission count explicitly.
     pub fn into_parts(self) -> (Vec<CleanupDecision>, usize) {
         (self.entries, self.omitted)
     }
@@ -638,8 +525,11 @@ impl CleanupDecisions {
         }
     }
 
-    // Borrow first and check the cap before cloning any content.
-    #[allow(clippy::too_many_arguments)]
+    // Checked against the cap before any content is copied.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "every field of a decision is borrowed so the cap is checked before cloning"
+    )]
     fn record(
         &mut self,
         stage: CleanupStage,
@@ -749,35 +639,19 @@ impl CleanupDecisions {
     }
 }
 
-/// Cleanup output and its bounded, in-memory explanation. No Debug: decisions contain transcript text.
+// No `Debug` because it holds transcript text.
 pub struct CleanupResult {
     pub segments: Vec<TranscriptSegment>,
     pub stats: CleanupStats,
     pub decisions: CleanupDecisions,
 }
 
-/// A span whose adaptation gate fired in at least this fraction of its blocks is not evidence of anything:
-/// the canceller froze its filter update because it judged the near end to dominate, so its echo estimate
-/// is stale for most of the span, and the comparison the audio rule makes is against a number that stopped
-/// tracking the room. Such a span is kept regardless of text similarity.
-///
-/// This is not merely a numerical scruple: "the gate fired" is the canceller's own statement that it heard
-/// near-end speech, which is precisely the case in which a `Me` segment must be kept.
+// A firing gate means the canceller heard near-end speech and stopped updating its estimate, so
+// such a span must be kept.
 const AUDIO_DOUBLE_TALK_LIMIT: f32 = 0.5;
 
-/// Clean one timeline in this order: sort by start (#157: the live path splices `Me` batches into the
-/// `Them` stream, and every rule below assumes neighbours in sequence are neighbours in time) → echo →
-/// merge → backchannel → fillers/stutters → lexicon. The order matters: dropping an echo first stops it
-/// from being merged into a real turn, merging before the backchannel pass protects a "Yeah." that is
-/// really the opening of a longer sentence, and the text rewrites run last so the structural passes
-/// compare what was actually said.
-///
-/// `carry` is a read-only set of segments from the previous live window. They are only ever consulted as
-/// echo *sources*, never mutated, and never appear in the output — that is how the live path catches an
-/// echo whose source landed just before the one-minute append boundary.
-///
-/// All far-end overlaps can supply acoustic context, and all text matches can protect a correction.
-/// Echo deletion cannot chain onto the far-end channel, which is never eligible for acoustic deletion.
+// The order matters: sorting makes neighbours adjacent, echoes go before merging, merging protects
+// a "Yeah." that opens a sentence, and rewrites come last; `carry` is only read.
 pub fn cleanup(
     segments: Vec<TranscriptSegment>,
     cfg: &CleanupConfig,
@@ -786,25 +660,7 @@ pub fn cleanup(
     cleanup_with_rules(segments, cfg, carry, None, None)
 }
 
-/// [`cleanup`] with the acoustic canceller's per-block record available to the echo pass.
-///
-/// Text alone cannot separate two populations that look identical: a `Me` row that is residual speaker
-/// bleed, and a `Me` row where both people genuinely used the same nouns. `evidence` answers the question
-/// text cannot — *was this mic span mostly echo?* — so the echo pass can drop a ghost whose wording is
-/// nowhere near the containment threshold.
-///
-/// Critical raw-text differences in any matched source protect the segment first. Otherwise a segment
-/// is dropped only when it is `Me` and all of these hold:
-///
-/// 1. it overlaps a far-end segment (`S.start < O.end && O.start < S.end`) — the far end had the floor;
-/// 2. `evidence(S.start, S.end)` returns a span covering at least one block;
-/// 3. that span's adaptation gate fired in fewer than [`AUDIO_DOUBLE_TALK_LIMIT`] of its blocks;
-/// 4. `mic_db − echo_estimate_db ≤ echo_audio_margin_db` — the mic carried little more than what the
-///    canceller was already subtracting as echo.
-///
-/// A span with **no blocks** is kept, as is a text-only duplicate. That is the AWS backend (no
-/// canceller), a sidecar that does not cover this recording, and a stats ring that overflowed: in all
-/// three, missing evidence cannot authorize deletion.
+// Missing evidence can never permit a deletion.
 pub fn cleanup_with_evidence(
     segments: Vec<TranscriptSegment>,
     cfg: &CleanupConfig,
@@ -814,9 +670,7 @@ pub fn cleanup_with_evidence(
     cleanup_with_rules(segments, cfg, carry, evidence, None)
 }
 
-/// [`cleanup_with_evidence`] plus a [`TextRule`] (the learned lexicon) applied to every surviving segment
-/// as the last pass. The rule runs even when `cfg.is_noop()`; callers that want nothing at all simply
-/// pass `None`.
+// The rule runs even when every other pass is off.
 pub fn cleanup_with_rules(
     segments: Vec<TranscriptSegment>,
     cfg: &CleanupConfig,
@@ -828,8 +682,7 @@ pub fn cleanup_with_rules(
     (result.segments, result.stats)
 }
 
-/// Rich counterpart of [`cleanup_with_rules`], retaining bounded decisions for every changed stage and
-/// every echo candidate. Original spans/text are retained in memory only; callers control persistence.
+// Holds transcript text in memory; the caller decides whether to store it.
 pub fn cleanup_with_decisions(
     segments: Vec<TranscriptSegment>,
     cfg: &CleanupConfig,
@@ -840,10 +693,7 @@ pub fn cleanup_with_decisions(
     cleanup_with_protected_decisions(segments, cfg, carry, evidence, rule, &[])
 }
 
-/// Preserve raw text for input rows already protected by an earlier echo assessment. Indices refer to
-/// `segments` before sorting, not text or timestamps; equal rows remain distinct. Protection survives
-/// merging and automatic backchannel/filler cleanup independently of the bounded decision ledger.
-/// Explicit caller-supplied text rules still run last.
+// Indices refer to `segments` before sorting, so equal rows stay distinct.
 pub fn cleanup_with_protected_decisions(
     segments: Vec<TranscriptSegment>,
     cfg: &CleanupConfig,
@@ -968,32 +818,22 @@ fn cleanup_impl(
     }
 }
 
-/// Possible filler noises, omitted only from loose candidate matching. Their raw spelling remains in
-/// the critical signature: `um` and `mm` may be units even without a neighboring numeric token.
+// Only for loose matching: `um` and `mm` can be units, so the critical signature keeps them.
 const FILLERS: &[&str] = &[
     "um", "umm", "uh", "uhh", "ah", "aah", "er", "erm", "hm", "hmm", "mm", "mmm", "mhm", "huh",
 ];
 
-/// The fillers the [`CleanupConfig::strip_fillers`] pass deletes from text. Deliberately narrower than
-/// [`FILLERS`]: `mm`/`mhm`/`huh` can be a whole (affirmative or questioning) turn, and a backchannel
-/// row is the backchannel pass's business, not this one's.
+// Narrower than `FILLERS` on purpose, because `mhm` or `huh` can be a whole turn.
 const STRIP_FILLERS: &[&str] = &[
     "um", "umm", "ummm", "uh", "uhh", "uhhh", "ah", "aah", "er", "erm", "hm", "hmm", "hmmm",
 ];
 
-/// Strip marked fillers and collapse stutters in one segment's text (#154). Unmarked medial filler
-/// spellings are retained because they may be units or identifiers. Returns the new text (possibly
-/// empty) and how many filler tokens and repeated words/bigrams went. The walk is token-by-token so
-/// punctuation glued to a filler is not lost: a filler's sentence-ending mark moves to the word before
-/// it, a comma before a filler is dropped so "I was, uh, thinking" reads "I was thinking", the sentence
-/// start is re-capitalised when the opening filler went, and a capital the decoder left on the word
-/// after a mid-sentence filler ("I think, um, We should") is lowered.
+// A filler in the middle without commas stays, because it may be a unit or an identifier.
 pub fn strip_fillers_text(text: &str) -> (String, usize, usize) {
     strip_fillers_inner(text, None)
 }
 
-/// The existing filler/stutter pass plus positions from its actual token choices. Trace overflow
-/// never changes the returned text/counts and is explicit in PositionedEdits::gap.
+// An overflowing trace never changes the text or the counts.
 pub fn strip_fillers_text_traced(text: &str) -> (String, usize, usize, PositionedEdits) {
     let mut trace = trace::FillerTrace::new();
     let (output, fillers, stutters) = strip_fillers_inner(text, Some(&mut trace));
@@ -1049,7 +889,7 @@ fn strip_fillers_inner(
                     trace.stutter(kept.last().is_some_and(|p| p.ends_with(',')), false);
                 }
                 stutters += 1;
-                // "we, we roll" keeps the later copy so the stutter's comma goes with it.
+                // Keeps the later copy, so the comma goes with the stutter.
                 if let Some(previous) = kept.last_mut()
                     && previous.ends_with(',')
                 {
@@ -1111,8 +951,8 @@ fn same_stutter_value(first: &str, second: &str) -> bool {
     if first == second {
         return true;
     }
-    // Only closed grammar/pronouns and the explicit intensifier acceptance "Very very" allow
-    // sentence-case equivalence. Unknown title-case words may be names ("May may", "Foo foo").
+    // Only grammar words may differ in case, because an unknown capitalized word can be a name
+    // ("May may").
     let lower = first.to_lowercase();
     first == upper_first(&lower)
         && second == lower
@@ -1144,7 +984,6 @@ fn upper_first(text: &str) -> String {
     }
 }
 
-/// The filler pass over a whole timeline: rewrite every segment, drop the ones it empties.
 fn strip_fillers_pass(
     segments: Vec<TranscriptSegment>,
     stats: &mut CleanupStats,
@@ -1203,8 +1042,7 @@ fn strip_fillers_pass(
     out
 }
 
-/// Single-word backchannels. They are both excluded from content tokens (they carry no information, so
-/// they must not prop up a containment score) and used to recognize a whole backchannel turn.
+// Left out of content tokens too, because they carry no information.
 const BACKCHANNELS: &[&str] = &[
     "yeah",
     "yep",
@@ -1226,7 +1064,6 @@ const BACKCHANNELS: &[&str] = &[
     "gotcha",
 ];
 
-/// Multi-word backchannel turns, matched on the whole normalized text.
 const BACKCHANNEL_PHRASES: &[&str] = &[
     "all right",
     "there we go",
@@ -1241,8 +1078,7 @@ const BACKCHANNEL_PHRASES: &[&str] = &[
     "no worries",
 ];
 
-/// Closed-class words that appear in nearly every utterance. Excluded from content tokens so containment
-/// measures shared *content*, not shared grammar.
+// Left out so containment measures shared content and not shared grammar.
 const STOPWORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "do", "for", "from", "had", "has",
     "have", "he", "her", "his", "i", "if", "in", "is", "it", "its", "just", "like", "me", "my",
@@ -1251,9 +1087,7 @@ const STOPWORDS: &[&str] = &[
     "you", "your", "i'm", "it's", "that's", "we're", "you're", "don't", "we've", "i've",
 ];
 
-/// Lowercase one raw token, keeping only letters plus word-internal `-`/`'` (so `uh-huh` and `don't`
-/// survive) and dropping the punctuation glued on by the decoder. Returns an empty string for a token with
-/// no letters at all (a bare number, an ellipsis).
+// Empty for a token without letters.
 fn normalize_token(raw: &str) -> String {
     let kept: String = raw
         .chars()
@@ -1268,7 +1102,6 @@ fn normalize_token(raw: &str) -> String {
     }
 }
 
-/// The segment's text as normalized tokens, punctuation stripped, in order.
 fn normalized_tokens(text: &str) -> Vec<String> {
     text.split_whitespace()
         .map(normalize_token)
@@ -1276,8 +1109,7 @@ fn normalized_tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The **set** of content tokens: normalized tokens minus fillers, stopwords and backchannels. A set (not a
-/// bag) so a stutter-repeated word cannot inflate a containment score.
+// A set, so a stuttered word can't raise the score.
 fn content_tokens(text: &str) -> BTreeSet<String> {
     normalized_tokens(text)
         .into_iter()
@@ -1288,7 +1120,6 @@ fn content_tokens(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Fraction of `subject`'s content tokens that also appear in `source`. Empty subject ⇒ 0.
 fn containment(subject: &BTreeSet<String>, source: &BTreeSet<String>) -> f64 {
     if subject.is_empty() {
         return 0.0;
@@ -1297,20 +1128,13 @@ fn containment(subject: &BTreeSet<String>, source: &BTreeSet<String>) -> f64 {
     shared as f64 / subject.len() as f64
 }
 
-/// The near-end mic track is one channel; every [`Speaker::Other`] label is the far-end channel. Echo and
-/// backchannel rules only ever compare *across* that boundary.
 fn is_me(segment: &TranscriptSegment) -> bool {
     matches!(segment.speaker, Speaker::Me)
 }
 
-/// One side of the echo comparison: a closed region's channel, span, and content-token set, computed once.
-///
-/// The live early-drop path (#149 phase 2) asks the same question of one mic region against a rolling ring
-/// of far-end regions **before** the region is published, so both paths ask it through this one type
-/// instead of through two copies of the thresholds.
+// One type for the live and batch paths, so their thresholds can't drift apart.
 #[derive(Clone, PartialEq)]
 pub struct EchoCandidate {
-    /// Near-end mic channel. Echo is only ever judged *across* this boundary.
     me: bool,
     start: f64,
     end: f64,
@@ -1320,7 +1144,6 @@ pub struct EchoCandidate {
 }
 
 impl EchoCandidate {
-    /// A candidate from a rendered segment — the batch and window rule.
     pub fn from_segment(segment: &TranscriptSegment) -> Self {
         Self {
             me: is_me(segment),
@@ -1332,8 +1155,6 @@ impl EchoCandidate {
         }
     }
 
-    /// A candidate from one closed region's words, before anything has rendered them as a segment — the
-    /// live rule. An empty region carries no tokens, so it is never an echo of anything.
     pub fn from_words(me: bool, words: &[Word]) -> Self {
         let text = words
             .iter()
@@ -1350,42 +1171,30 @@ impl EchoCandidate {
         }
     }
 
-    /// Seconds from call start at which this region begins.
     pub fn start(&self) -> f64 {
         self.start
     }
 
-    /// Seconds from call start at which this region ends.
     pub fn end(&self) -> f64 {
         self.end
     }
 
-    /// How many distinct content tokens the region carries — the unit "short" is measured in.
     pub fn content_tokens(&self) -> usize {
         self.tokens.len()
     }
 
-    /// Text-only candidate match on the **other** channel, inside the echo window. This is NOT a
-    /// deletion verdict: callers must use [`echo_verdict`] or [`echo_assessment`] to decide publication.
-    ///
-    /// Three or more content tokens match when `echo_containment` of them appear in the source. One
-    /// or two are only enough when the match is total **and** this region's whole span sits inside the
-    /// source's — that is the #107 phantom (`Me: Gateway` in the middle of a far-end monologue), and
-    /// requiring containment of the span is what keeps a genuine one-word interjection.
-    /// An identical nonempty normalized sequence also supports a candidate, including pure
-    /// backchannels whose case differs. It still cannot authorize deletion without the shared verdict.
+    // Never a verdict: callers must use `echo_verdict` or `echo_assessment`, and one or two words
+    // match only when wholly inside the source.
     pub fn is_echo_of(&self, source: &Self, cfg: &CleanupConfig) -> bool {
         if source.me == self.me {
             return false;
         }
-        // The source must have started first and still be inside the echo window.
         let in_window =
             source.start <= self.start && self.start <= source.end + cfg.echo_window_seconds;
         if !in_window {
             return false;
         }
-        // Case-only backchannels can have no content tokens ("Okay" / "OKAY"). A nonempty
-        // normalized sequence still establishes a text match inside the same time/channel gates.
+        // "Okay" and "OKAY" have no content tokens but still match as text.
         if !self.normalized.is_empty() && self.normalized == source.normalized {
             return true;
         }
@@ -1401,11 +1210,8 @@ impl EchoCandidate {
     }
 }
 
-/// A deliberately small grammar vocabulary. Every unknown token is retained, rather than guessing
-/// which tokens are names, identifiers, units, or negators. Order, case, digits, and internal punctuation
-/// survive. Grammar exemptions apply only with ordinary casing and outside numeric context, so
-/// `A`, `Ah`, `mm`, or `um` cannot disappear from a quantity. In particular, the candidate detector's
-/// STOPWORDS must never define this signature.
+// Kept small on purpose: every unknown token is retained, because it may be a name, unit or
+// negation; `STOPWORDS` must never be used here.
 const ECHO_GRAMMAR: &[&str] = &[
     "a", "an", "the", "am", "is", "are", "was", "were", "be", "been", "being",
 ];
@@ -1421,8 +1227,7 @@ fn critical_tokens(text: &str) -> Vec<String> {
 }
 
 fn trim_critical_token(raw: &str) -> &str {
-    // Preserve a leading decimal point, signs, currency, %, /, # and @. A terminal full stop is
-    // sentence punctuation; internal decimal/version dots are retained.
+    // A final full stop is punctuation; signs, currency and inner dots are part of the value.
     raw.trim_start_matches([
         '\"', '\'', '“', '”', '‘', '’', '(', ')', '[', ']', '{', '}', ',', '!', '?', ';', ':', '¿',
         '¡',
@@ -1440,12 +1245,10 @@ struct RawTokenContext<'a> {
     can_recase: bool,
 }
 
-/// Subject pronouns may recover ordinary mid-sentence case after a filler ("um, We should"). This is
-/// solely a sentence-repair allowance: it never removes a token from the raw critical signature.
+// Only repairs the case after a filler; it never removes a token from the signature.
 const FILLER_RECASE_PRONOUNS: &[&str] = &["i", "you", "he", "she", "it", "we", "they"];
 
-/// Raw nonempty tokens and whether context, case or punctuation protects them from lossy normalization.
-/// Indices retain the original whitespace-token positions so a caller can also preserve punctuation.
+// Indices refer to the original words, so a caller can keep the punctuation too.
 fn raw_token_context(text: &str) -> impl Iterator<Item = RawTokenContext<'_>> {
     let mut tokens = text
         .split_whitespace()
@@ -1458,8 +1261,7 @@ fn raw_token_context(text: &str) -> impl Iterator<Item = RawTokenContext<'_>> {
     let mut first = true;
     std::iter::from_fn(move || {
         let (index, raw, token) = tokens.next()?;
-        // Units and identifiers may precede or follow a number. Protect both neighbors before
-        // considering exemptions; no vocabulary can safely enumerate all such critical tokens.
+        // A unit can come before or after its number, so both neighbours are protected.
         let numeric_context = previous_numeric
             || tokens
                 .peek()
@@ -1468,9 +1270,7 @@ fn raw_token_context(text: &str) -> impl Iterator<Item = RawTokenContext<'_>> {
         let sentence_case = token == upper_first(&lower);
         let ordinary_case = token == lower || (first && sentence_case);
         let normalization_loss = lower != normalize_token(token);
-        // Unmarked medial fillers are ambiguous units/content. Preserve them without guessing a
-        // unit or numeral vocabulary. Leading fillers and comma-marked hesitations remain eligible
-        // for ordinary cleanup; cross-channel critical protection overrides even those removals.
+        // A filler in the middle without commas may be a unit, so it is kept.
         let hesitation_context = first || raw.ends_with(',') || previous_comma;
         let ambiguous_filler = FILLERS.contains(&lower.as_str()) && !hesitation_context;
         previous_numeric = token.chars().any(char::is_numeric);
@@ -1494,7 +1294,6 @@ fn raw_token_context(text: &str) -> impl Iterator<Item = RawTokenContext<'_>> {
     })
 }
 
-/// The shared echo deletion decision, without attribution. See [`echo_assessment`] for the policy.
 pub fn echo_verdict<'a>(
     subject: &EchoCandidate,
     sources: impl IntoIterator<Item = &'a EchoCandidate>,
@@ -1504,11 +1303,8 @@ pub fn echo_verdict<'a>(
     echo_assessment(subject, sources, cfg, evidence).verdict
 }
 
-/// Assess all relevant opposite-channel sources before deleting anything. Any text-matched critical
-/// difference protects the subject, including a non-overlapping earlier source in the echo window or
-/// a later-starting overlapping source. Text matches without acoustic proof are only suspected.
-/// Only a mic subject with overlapping far-end speech and the existing quiet-mic/double-talk predicate
-/// can be dropped. Far-end subjects are never acoustically measured and are never echo-deleted.
+// Every overlapping source is checked first, because one critical difference protects the row;
+// far-end rows are never deleted.
 pub fn echo_assessment<'a>(
     subject: &EchoCandidate,
     sources: impl IntoIterator<Item = &'a EchoCandidate>,
@@ -1560,8 +1356,7 @@ pub fn echo_assessment<'a>(
     }
 }
 
-/// Apply the shared conservative verdict and retain decisions before removing acoustically supported
-/// mic echoes. Text candidates and protected corrections remain in the output.
+// Recorded before anything is removed.
 fn drop_echoes(
     segments: Vec<TranscriptSegment>,
     cfg: &CleanupConfig,
@@ -1596,24 +1391,18 @@ fn drop_echoes(
         }
     }
 
-    let mut kept_flags = kept.iter();
-    preserve_raw.retain(|_| *kept_flags.next().unwrap());
-    let mut kept = kept.into_iter();
+    retain_kept(preserve_raw, &kept);
     let mut out = segments;
-    out.retain(|_| kept.next().unwrap_or(true));
+    retain_kept(&mut out, &kept);
     out
 }
 
-/// The audio verdict for one span: `Some(evidence)` covering at least one block, whose gate stayed mostly
-/// quiet, and whose mic energy is within `echo_audio_margin_db` of the echo the canceller subtracted.
-/// Every other case — no evidence, no blocks, a gate that fired for most of the span, a mic well above the
-/// estimate — is `false` and cannot authorize echo deletion.
+// No evidence, no blocks or a gate that mostly fired never permits a deletion.
 fn is_mostly_echo(evidence: Option<SpanEvidence>, cfg: &CleanupConfig) -> bool {
     let Some(e) = evidence else {
         return false;
     };
-    // Spelled out rather than negated: `!(a < b)` trips `neg_cmp_op_on_partial_ord`, and a NaN fraction
-    // must fail the guard rather than pass it.
+    // Written this way so a NaN fails the check.
     let gate_stayed_quiet = e.double_talk_fraction < AUDIO_DOUBLE_TALK_LIMIT;
     if e.blocks == 0 || !gate_stayed_quiet {
         return false;
@@ -1622,10 +1411,12 @@ fn is_mostly_echo(evidence: Option<SpanEvidence>, cfg: &CleanupConfig) -> bool {
     excess.is_finite() && excess <= cfg.echo_audio_margin_db
 }
 
-/// Join consecutive same-speaker segments separated by at most `merge_gap_seconds` **when the other channel
-/// did not start a turn in between**. That last clause is the whole point: VAD tuning can lengthen the
-/// silence it tolerates, but it cannot know that the far end took the floor, and merging across a real
-/// exchange would rewrite who said what to whom.
+fn retain_kept<T>(items: &mut Vec<T>, kept: &[bool]) {
+    let mut kept = kept.iter().copied();
+    items.retain(|_| kept.next().unwrap_or(true));
+}
+
+// Never merges across a turn the other channel started, which would change who said what to whom.
 fn merge_fragments(
     segments: Vec<TranscriptSegment>,
     cfg: &CleanupConfig,
@@ -1644,12 +1435,11 @@ fn merge_fragments(
         .map(|s| s.start)
         .collect();
 
-    let mut out: Vec<TranscriptSegment> = Vec::with_capacity(segments.len());
-    let mut merged_protection: Vec<bool> = Vec::with_capacity(segments.len());
+    let mut out: Vec<(TranscriptSegment, bool)> = Vec::with_capacity(segments.len());
     let mut group_start = 0;
     for (i, b) in segments.iter().enumerate() {
         let mergeable = match out.last() {
-            Some(a) => {
+            Some((a, _)) => {
                 let interrupted = if is_me(b) { &them_starts } else { &me_starts };
                 a.speaker == b.speaker
                     && b.start - a.end <= cfg.merge_gap_seconds
@@ -1660,33 +1450,31 @@ fn merge_fragments(
             None => false,
         };
         match out.last_mut() {
-            Some(a) if mergeable => {
+            Some((a, protected)) if mergeable => {
                 a.text = format!("{} {}", a.text.trim_end(), b.text.trim_start());
                 a.end = b.end;
                 stats.merged += 1;
-                *merged_protection.last_mut().unwrap() |= preserve_raw[i];
+                *protected |= preserve_raw[i];
             }
-            _ => {
-                if i - group_start > 1 {
-                    record_merge(&segments, group_start, i, out.last().unwrap(), decisions);
+            finished => {
+                if i - group_start > 1
+                    && let Some((merged, _)) = finished
+                {
+                    record_merge(&segments, group_start, i, merged, decisions);
                 }
                 group_start = i;
-                out.push(b.clone());
-                merged_protection.push(preserve_raw[i]);
+                out.push((b.clone(), preserve_raw[i]));
             }
         }
     }
-    if segments.len() - group_start > 1 {
-        record_merge(
-            &segments,
-            group_start,
-            segments.len(),
-            out.last().unwrap(),
-            decisions,
-        );
+    if segments.len() - group_start > 1
+        && let Some((merged, _)) = out.last()
+    {
+        record_merge(&segments, group_start, segments.len(), merged, decisions);
     }
-    *preserve_raw = merged_protection;
-    out
+    let (merged, protection) = out.into_iter().unzip();
+    *preserve_raw = protection;
+    merged
 }
 
 fn record_merge(
@@ -1722,9 +1510,7 @@ fn record_merge(
     );
 }
 
-/// Drop pure backchannels spoken over the other channel — "Yeah." while the far end is mid-sentence is
-/// listening, not content. A backchannel that answers a question is kept: if the nearest earlier
-/// other-channel segment ends in `?`, this row is the answer to it.
+// Kept when it answers a question.
 fn drop_backchannel_turns(
     segments: Vec<TranscriptSegment>,
     stats: &mut CleanupStats,
@@ -1743,7 +1529,7 @@ fn drop_backchannel_turns(
         if !over_other_speech {
             continue;
         }
-        // Time-sorted input ⇒ the last other-channel segment at or before this start is the nearest one.
+        // The input is sorted, so the last earlier one is the nearest.
         let answers_a_question = segments
             .iter()
             .rfind(|o| is_me(o) != is_me(s) && o.start <= s.start)
@@ -1764,17 +1550,13 @@ fn drop_backchannel_turns(
         );
     }
 
-    let mut kept_flags = kept.iter();
-    preserve_raw.retain(|_| *kept_flags.next().unwrap());
-    let mut kept = kept.into_iter();
+    retain_kept(preserve_raw, &kept);
     let mut out = segments;
-    out.retain(|_| kept.next().unwrap_or(true));
+    retain_kept(&mut out, &kept);
     out
 }
 
-/// Whether the whole utterance is backchannel: a listed phrase, or nothing but backchannel words and
-/// fillers ("Yeah yeah.", "Um, okay."). Raw values must survive normalization before any turn can be
-/// discarded: "Okay, 15000." is an answer containing a number, not an empty acknowledgement.
+// A number keeps the turn: "Okay, 15000." is an answer.
 fn is_backchannel(text: &str) -> bool {
     let single_token = raw_token_context(text).count() == 1;
     if raw_token_context(text).any(|context| {
@@ -1850,7 +1632,6 @@ mod tests {
 
     #[test]
     fn diarize_attributes_words_by_overlap_and_breaks_on_speaker_change() {
-        // Two far-end speakers alternating; words land inside each turn.
         let words = [
             word(0.0, 0.5, "Hi"),
             word(0.5, 1.0, "there"),
@@ -1888,7 +1669,6 @@ mod tests {
 
     #[test]
     fn diarize_word_outside_all_turns_takes_nearest() {
-        // A word just after the only turn ends → attributed to that turn.
         let words = [word(5.0, 5.4, "late")];
         let turns = [SpeakerTurn {
             start: 0.0,
@@ -1900,11 +1680,8 @@ mod tests {
         assert_eq!(segs[0].speaker, Speaker::Other("Them 1".into()));
     }
 
-    // ---- cleanup (#149) ----------------------------------------------------------------------------
-    //
-    // Fixtures are synthetic. This repository is public and the transcripts that motivated the rules are
-    // private meetings, so the shapes are reproduced (an echo 1–5 s late, a fragment split by a breath, a
-    // backchannel over the far end) with invented words.
+    // Invented wording only: this repository is public and the calls behind these rules are
+    // private.
 
     fn seg(speaker: Speaker, start: f64, end: f64, text: &str) -> TranscriptSegment {
         TranscriptSegment {
@@ -1927,7 +1704,6 @@ mod tests {
         segments.iter().map(|s| s.text.as_str()).collect()
     }
 
-    /// Only the echo pass, so a fixture's fragments/backchannels don't confuse what is being asserted.
     fn echo_only() -> CleanupConfig {
         CleanupConfig {
             merge_gap_seconds: 0.0,
@@ -1937,7 +1713,6 @@ mod tests {
         }
     }
 
-    /// Only the merge pass.
     fn merge_only() -> CleanupConfig {
         CleanupConfig {
             echo_drop: false,
@@ -1947,7 +1722,6 @@ mod tests {
         }
     }
 
-    /// The structural passes without the filler pass, for fixtures whose wording is the assertion.
     fn structural() -> CleanupConfig {
         CleanupConfig {
             strip_fillers: false,
@@ -2517,7 +2291,6 @@ mod tests {
             );
             assert_eq!(decision.source.unwrap().start, 10.0);
         }
-        // A source beginning later still overlaps the mic and must not bypass critical protection.
         let result = cleanup_with_decisions(
             vec![
                 subject,
@@ -2766,7 +2539,6 @@ mod tests {
         assert_eq!(decisions.entries().len(), 1);
         assert_eq!(decisions.omitted, 3);
         assert!(decisions.bytes() <= CLEANUP_DECISION_BYTES);
-        // A large record does not prevent a subsequent small decision from being retained.
         decisions.record_echo(
             CleanupStage::EarlyEcho,
             4,
@@ -2816,8 +2588,7 @@ mod tests {
         assert_eq!(stats.echo_dropped_me, 0);
     }
 
-    /// Two of three content tokens shared is 0.67 — below the 0.7 threshold, so a genuinely different
-    /// sentence that happens to reuse the topic's nouns survives.
+    // Two of three content words is 0.67, just under the threshold.
     fn near_miss_fixture() -> Vec<TranscriptSegment> {
         vec![
             them(
@@ -2835,7 +2606,6 @@ mod tests {
         assert_eq!(out.len(), 2, "0.67 containment must not be an echo");
         assert_eq!(stats.echo_dropped_me, 0);
 
-        // Lowering the text-match threshold still cannot authorize deletion.
         let loose = CleanupConfig {
             echo_containment: 0.6,
             ..echo_only()
@@ -2978,7 +2748,6 @@ mod tests {
         assert_eq!(carry.len(), 1, "carry is read-only");
     }
 
-    /// A text match cannot start a deletion chain; all repeats survive without acoustic evidence.
     #[test]
     fn text_only_candidates_never_start_a_deletion_chain() {
         let segments = vec![
@@ -2996,19 +2765,15 @@ mod tests {
     #[test]
     fn stats_count_structural_changes_without_text_only_echo_deletions() {
         let segments = vec![
-            // Me first; the far-end repetition must survive.
             me(0.0, 3.0, "The retention sweep runs hourly now."),
             them(4.0, 5.5, "Retention sweep hourly."),
-            // A far-end utterance echoed back onto the mic.
             them(
                 20.0,
                 30.0,
                 "The gateway is what times out when the queue backs up.",
             ),
             me(22.0, 22.4, "Gateway."),
-            // A pure backchannel over that same far-end turn.
             me(26.0, 26.3, "Yeah."),
-            // Two mic fragments with nobody else speaking in between.
             me(40.0, 41.0, "I will send the summary"),
             me(42.5, 43.5, "after this call."),
         ];
@@ -3072,7 +2837,7 @@ mod tests {
         assert_eq!(stats.changed(), 0);
     }
 
-    /// Timing arithmetic must stay panic-free on a NaN a decoder should never produce but might.
+    // A decoder shouldn't produce a NaN time, but one must not panic.
     #[test]
     fn nan_timings_are_passed_through_rather_than_panicking() {
         let segments = vec![
@@ -3087,8 +2852,7 @@ mod tests {
 
     #[test]
     fn segments_are_sorted_by_start_before_any_pass_so_spliced_batches_see_true_adjacency() {
-        // #157: the live path emits `Me` in batches spliced into the `Them` stream, so file order is
-        // not time order and an echo pair may not be adjacent in the input.
+        // The live path adds `Me` rows in batches, so file order isn't time order.
         let segments = vec![
             them(
                 20.0,
@@ -3264,8 +3028,6 @@ mod tests {
         }
     }
 
-    /// `split_regions` splits exactly where `words_to_segments` does, and keeps the words themselves so a
-    /// withheld region can be published later unchanged.
     #[test]
     fn regions_split_on_the_same_pause_segments_do() {
         let words = [
@@ -3282,8 +3044,6 @@ mod tests {
         assert!(split_regions(&[word(0.0, 0.1, "")], SEGMENT_GAP).is_empty());
     }
 
-    /// The candidate built from a region's words asks the same question as the one built from the rendered
-    /// segment, so the live path and the window path cannot drift apart.
     #[test]
     fn echo_candidate_from_words_matches_the_rendered_segment() {
         let cfg = CleanupConfig::default();
@@ -3301,7 +3061,6 @@ mod tests {
         assert_eq!(subject.end(), 13.9);
         assert_eq!(subject.content_tokens(), 2);
         assert!(subject.is_echo_of(&source, &cfg));
-        // Same verdict through the rendered segment.
         assert!(
             EchoCandidate::from_segment(&TranscriptSegment {
                 speaker: Speaker::Me,
@@ -3311,12 +3070,10 @@ mod tests {
             })
             .is_echo_of(&source, &cfg)
         );
-        // Same channel is never an echo, and an empty region has nothing to match.
         assert!(!subject.is_echo_of(&subject, &cfg));
         assert!(!EchoCandidate::from_words(true, &[]).is_echo_of(&source, &cfg));
     }
 
-    /// A short genuine answer is not an echo: it shares no content with the far-end region it follows.
     #[test]
     fn echo_candidate_keeps_a_short_answer_that_shares_no_content() {
         let cfg = CleanupConfig::default();
@@ -3330,10 +3087,6 @@ mod tests {
         assert!(!answer.is_echo_of(&source, &cfg));
     }
 
-    // ---- audio evidence (#149 phase 3b) --------------------------------------------------------------
-
-    /// A canned canceller reading for every span: `blocks` non-zero and the mic sitting `excess` dB above
-    /// the echo estimate.
     fn evidence_of(
         blocks: usize,
         excess: f32,
@@ -3351,7 +3104,6 @@ mod tests {
 
     #[test]
     fn audio_evidence_drops_a_ghost_the_text_rule_would_keep() {
-        // Nothing in common with the far-end turn: containment is 0, so the text rules keep this row.
         let segments = vec![
             them(
                 10.0,
@@ -3371,7 +3123,6 @@ mod tests {
             vec!["The calibration jig arrives from Toronto on Tuesday."]
         );
         assert_eq!(stats.echo_dropped_audio, 1);
-        // The audio drop is counted on its own, never folded into the text counters.
         assert_eq!(stats.echo_dropped_me, 0);
         assert_eq!(stats.changed(), 1);
     }
@@ -3386,7 +3137,6 @@ mod tests {
             ),
             me(12.0, 12.6, "Gateway harness."),
         ];
-        // 9 dB above the estimate is real near-end speech riding on top of the residual echo.
         let loud_mic = evidence_of(4, 9.0, 0.0);
         let (out, stats) = cleanup_with_evidence(segments, &echo_only(), &[], Some(&loud_mic));
         assert_eq!(out.len(), 2);
@@ -3404,11 +3154,9 @@ mod tests {
             me(12.0, 12.6, "Gateway harness."),
             me(21.0, 22.0, "Calibration jig from Toronto."),
         ];
-        // AWS, or a recording with no sidecar: the accessor answers, but with nothing measured.
         let empty = evidence_of(0, -40.0, 0.0);
         let (out, stats) = cleanup_with_evidence(segments.clone(), &echo_only(), &[], Some(&empty));
         assert_eq!(stats.echo_dropped_audio, 0);
-        // A text match is recorded but cannot delete the repeated row.
         assert_eq!(stats.echo_dropped_me, 0);
         assert_eq!(
             texts(&out),
@@ -3419,7 +3167,6 @@ mod tests {
             ]
         );
 
-        // An accessor that returns None for the span is the same story.
         let absent = |_s: f64, _e: f64| None;
         let (out, stats) = cleanup_with_evidence(segments, &echo_only(), &[], Some(&absent));
         assert_eq!(stats.echo_dropped_audio, 0);
@@ -3429,8 +3176,6 @@ mod tests {
 
     #[test]
     fn audio_rule_needs_far_end_speech_under_the_mic_span() {
-        // A quiet mic passage with no far end talking is not a ghost — both energies just sit near the
-        // floor, and their difference is small for the uninteresting reason.
         let segments = vec![
             them(
                 0.0,
@@ -3465,21 +3210,17 @@ mod tests {
             ),
             me(12.0, 12.6, "Gateway harness."),
         ];
-        // The adaptation gate fired for most of the span: the canceller itself says the near end
-        // dominated, and its echo estimate stopped adapting. Keep the row.
         let frozen = evidence_of(4, 0.0, 0.75);
         let (out, stats) =
             cleanup_with_evidence(segments.clone(), &echo_only(), &[], Some(&frozen));
         assert_eq!(out.len(), 2);
         assert_eq!(stats.echo_dropped_audio, 0);
 
-        // Exactly at the limit is still a freeze.
         let borderline = evidence_of(4, 0.0, AUDIO_DOUBLE_TALK_LIMIT);
         let (out, _) =
             cleanup_with_evidence(segments.clone(), &echo_only(), &[], Some(&borderline));
         assert_eq!(out.len(), 2);
 
-        // Just under it is not.
         let mostly_quiet = evidence_of(4, 0.0, 0.49);
         let (out, stats) = cleanup_with_evidence(segments, &echo_only(), &[], Some(&mostly_quiet));
         assert_eq!(out.len(), 1);
@@ -3488,8 +3229,6 @@ mod tests {
 
     #[test]
     fn the_audio_rule_never_fires_on_a_far_end_segment() {
-        // The short row sits inside the other channel's turn and its span reads as pure echo — but it is
-        // the far-end track, which the canceller never measured. Only `Me` is the mic.
         let segments = vec![
             me(
                 10.0,
